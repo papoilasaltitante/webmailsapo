@@ -4,11 +4,14 @@ const { EventEmitter } = require('node:events');
 const { SapoError, FOLDER } = require('./sapo-client');
 const { snippet } = require('./excerpt');
 const { checkFiles, mimeType, withQuote } = require('./compose');
-const { Search, PAGE: SEARCH_PAGE } = require('./search');
+const { Search, PAGE: SEARCH_PAGE, identity } = require('./search');
 
 const PAGE = 50;
 const PREFETCH = 30;         // mensagens lidas em segundo plano, por pasta
 const PREFETCH_DELAY = 700;  // ms entre mensagens, para não sobrecarregar o SAPO
+const FAR = 1000;            // até onde procurar uma mensagem que não está na lista carregada
+const REMEMBER = 100;        // mensagens abertas ou acabadas de chegar de que se guarda a identidade
+const MAX_UNDO = 20;
 const STALE_FOR_ACTIONS = 2 * 60 * 1000;
 const KEEP_ALIVE_AFTER = 60 * 1000;
 
@@ -23,7 +26,8 @@ const MAIN_FOLDERS = [
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Eventos: 'change' (há estado novo), 'new-mail' (mensagens), 'auth' (é preciso iniciar sessão).
+ * Eventos: 'change' (há estado novo), 'new-mail' (mensagens), 'auth' (é preciso iniciar sessão),
+ * 'online' (a ligação voltou).
  */
 class Mailbox extends EventEmitter {
   constructor(client, cache = {}, { prefetchDelay = PREFETCH_DELAY, bodies = new Map(), confirmWaits = [1000, 4000] } = {}) {
@@ -46,6 +50,11 @@ class Mailbox extends EventEmitter {
     this.kept = {};                        // folderId -> { desc: ids, asc: ids } a manter guardados
     this.search = null;                    // pesquisa em curso (ver search.js)
     this.webmailWindows = 0;               // janelas do webmail abertas, que partilham a sessão
+    this.opened = new Map();               // "pasta/id" -> mensagem aberta, mesmo fora da lista carregada
+    this.returned = new Set();             // identidades repostas na Caixa de Entrada: não são correio novo
+    this.moves = [];                       // o que se pode anular, a última no fim: { from, to, messages }
+    this.acting = Promise.resolve();       // ações em curso; anular espera por elas
+    this.previews = null;                  // linhas à vista ainda sem pré-visualização: { folder, ids }
     this.verified = {};                    // folderId -> hora da última lista vinda do servidor
     this.chain = Promise.resolve();
     this.urgent = 0;
@@ -68,7 +77,14 @@ class Mailbox extends EventEmitter {
   // Os pedidos vão um a um. Os do utilizador passam à frente da leitura em segundo plano.
   #run(fn) {
     this.urgent++;
-    const p = this.chain.then(fn).finally(() => { this.urgent--; });
+    const p = this.chain.then(fn).then((result) => {
+      // Se um pedido resultou, a ligação voltou: o aviso não pode ficar à espera da próxima verificação.
+      if (this.status === 'offline' && (result === true || result?.ok)) {
+        this.#setStatus('ok');
+        this.emit('online');
+      }
+      return result;
+    }).finally(() => { this.urgent--; });
     this.chain = p.catch(() => {});
     return p;
   }
@@ -183,10 +199,25 @@ class Mailbox extends EventEmitter {
   #detectNew(messages) {
     const newest = Math.max(0, ...messages.map((m) => Number(m.id)));
     if (this.lastSeen) {
-      const fresh = messages.filter((m) => Number(m.id) > this.lastSeen && m.unread);
+      const fresh = messages.filter((m) => Number(m.id) > this.lastSeen && m.unread && !this.returned.has(identity(m)));
+      for (const m of fresh) this.#remember(FOLDER.inbox, m);
       if (fresh.length) this.emit('new-mail', fresh);
     }
     this.lastSeen = Math.max(newest, this.lastSeen);
+  }
+
+  #remember(folderId, m) {
+    this.opened.set(`${folderId}/${m.id}`, m);
+    if (this.opened.size > REMEMBER) this.opened.delete(this.opened.keys().next().value);
+  }
+
+  /**
+   * A mensagem, esteja ou não na lista carregada, sempre com o id que se pediu: dentro de um
+   * resultado de pesquisa, `m.id` é a posição nessa pesquisa e noutro sítio seria outra mensagem.
+   */
+  known(folderId, id) {
+    const item = this.#searchItem(folderId, id);
+    return this.#find(folderId, id) || (item && { ...item.m, id: item.id }) || this.opened.get(`${folderId}/${id}`);
   }
 
   /** O que saiu da pasta no webmail deixa também de ficar guardado no Mac. */
@@ -220,6 +251,8 @@ class Mailbox extends EventEmitter {
   /** Corpo completo da mensagem e nomes dos anexos. Não a marca como lida. */
   async body(folderId, id, { fresh = false } = {}) {
     const item = this.#searchItem(folderId, id);
+    const listed = this.#find(folderId, id);
+    if (listed) this.#remember(folderId, listed);
     const cached = !fresh && (Search.isTemporary(id) ? item?.body : this.#cachedBody(`${folderId}/${id}`));
     if (cached) return { ok: true, body: cached };
     return this.#run(async () => {
@@ -233,6 +266,28 @@ class Mailbox extends EventEmitter {
         return this.#fail(err);
       }
     });
+  }
+
+  /**
+   * Vai buscar as imagens embutidas, uma a uma para não prender os outros pedidos, e guarda-as com
+   * a mensagem. Devolve { endereço: data: }; as que faltarem não vêm.
+   */
+  async images(folderId, id, urls) {
+    const images = {};
+    for (const url of urls) {
+      const res = await this.#run(async () => {
+        try { return { ok: true, data: await this.client.embedded(url) }; } catch (err) { return this.#fail(err); }
+      });
+      if (!res.ok) return { ...res, images };
+      if (res.data) images[url] = res.data;
+    }
+    const key = `${folderId}/${id}`;
+    const body = Search.isTemporary(id) ? this.#searchItem(folderId, id)?.body : this.bodies.get(key);
+    if (body && Object.keys(images).length) {
+      body.images = { ...body.images, ...images };
+      if (!Search.isTemporary(id)) this.bodies.set(key, body);
+    }
+    return { ok: true, images };
   }
 
   // ---------- Pesquisa ----------
@@ -289,10 +344,18 @@ class Mailbox extends EventEmitter {
     return { real: ids.filter((id) => !Search.isTemporary(id)), items, missing: items.length < temporary.length };
   }
 
-  /** Lê, devagar, as mensagens mais recentes que ainda não estão guardadas no Mac. */
+  /** Pré-visualiza também estas mensagens, que estão à vista na lista. */
+  preview(folderId, ids) {
+    this.previews = { folder: folderId, ids: ids.filter((id) => !Search.isTemporary(id)).slice(0, PREFETCH) };
+    return this.prefetch(folderId);
+  }
+
+  /** Lê, devagar, as mensagens à vista e as primeiras da lista que ainda não estão guardadas no Mac. */
   async prefetch(folderId) {
     const run = ++this.prefetchRun;
-    for (const { id } of (this.lists[folderId]?.messages || []).slice(0, PREFETCH)) {
+    const inView = this.previews?.folder === folderId ? this.previews.ids : [];
+    const first = (this.lists[folderId]?.messages || []).slice(0, PREFETCH).map((m) => m.id);
+    for (const id of new Set([...inView, ...first])) {
       if (this.snippets[`${folderId}/${id}`] !== undefined) continue;
       await wait(this.prefetchDelay);
       while (this.urgent) await this.chain;
@@ -517,17 +580,98 @@ class Mailbox extends EventEmitter {
     });
   }
 
+  // ---------- Apagar, spam, repor e anular ----------
+
+  /** No Lixo e no Spam o webmail apaga de vez; nas outras pastas dá para anular. */
   remove(folderId, ids) {
-    return this.#act(folderId, ids, (view, list) => this.client.remove(view, list));
+    const forever = folderId === FOLDER.trash || folderId === FOLDER.spam;
+    return this.#act(folderId, ids, (view, list) => this.client.remove(view, list), forever ? null : FOLDER.trash);
   }
 
   reportSpam(folderId, ids, isSpam) {
-    return this.#act(folderId, ids, (view, list) => this.client.reportSpam(view, list, isSpam));
+    return this.#act(folderId, ids, (view, list) => this.client.reportSpam(view, list, isSpam), isSpam ? FOLDER.spam : FOLDER.inbox);
   }
 
-  async #act(folderId, ids, action) {
+  /** Do Lixo para a Caixa de Entrada. */
+  restore(folderId, ids) {
+    return this.#act(folderId, ids, (view, list) => this.client.move(view, FOLDER.inbox, list), FOLDER.inbox);
+  }
+
+  /** Desfaz o último apagar, spam ou repor, mesmo que ainda esteja a decorrer. */
+  async undoLast() {
+    await this.acting;
+    const last = this.moves.pop();
+    if (!last) return { ok: false, empty: true };
+    const { from, to, messages } = last;
+    return this.#run(async () => {
+      try {
+        const ids = await this.#locateMoved(to, messages);
+        if (from === FOLDER.inbox) for (const m of messages) this.returned.add(identity(m));
+        // Entre a Caixa de Entrada e o Spam, desfaz-se pelo mesmo pedido, para o filtro do SAPO também saber.
+        if (to === FOLDER.spam && from === FOLDER.inbox) await this.client.reportSpam(to, ids, false);
+        else if (to === FOLDER.inbox && from === FOLDER.spam) await this.client.reportSpam(to, ids, true);
+        else await this.client.move(to, from, ids);
+        const { messages: left } = await this.client.list(to, { count: PAGE });
+        if (left.some((m) => ids.includes(m.id))) throw new SapoError('server', 'O webmail não moveu a mensagem.');
+        await this.#loadList(from);
+        await this.#refreshAfter([to]);
+        await this.#reloadSearch();
+        const wanted = new Set(messages.map(identity));
+        return { ok: true, folder: from, count: ids.length, ids: this.lists[from].messages.filter((m) => wanted.has(identity(m))).map((m) => m.id) };
+      } catch (err) {
+        this.moves.push(last);
+        return this.#fail(err);
+      }
+    });
+  }
+
+  /**
+   * Ids que as mensagens têm agora na pasta para onde foram. O webmail dá-lhes outro número ao
+   * mudar de pasta: se houver iguais, as que acabaram de chegar são as de número mais alto.
+   */
+  async #locateMoved(folderId, messages) {
+    for (const count of [PAGE, FAR]) {
+      const listed = await this.client.list(folderId, { count });
+      const ids = [];
+      for (const key of new Set(messages.map(identity))) {
+        const same = listed.messages.filter((m) => identity(m) === key).map((m) => m.id).sort((a, b) => b - a);
+        ids.push(...same.slice(0, messages.filter((m) => identity(m) === key).length));
+      }
+      if (ids.length === messages.length) return ids;
+      if (listed.messages.length >= listed.total) break;
+    }
+    const name = this.folders.find((f) => f.id === folderId)?.name;
+    throw new SapoError('server', `A mensagem já não está na pasta ${name} do webmail.`);
+  }
+
+  async #reloadSearch() {
+    if (!this.search) return;
+    await this.search.load(this.lists[this.search.folder]?.messages || []).catch(() => {});
+    this.emit('change');
+  }
+
+  /** `to`: pasta para onde o webmail as leva, ou null se não der para anular. */
+  #act(folderId, ids, action, to) {
+    const task = this.#perform(folderId, ids, action, to);
+    this.acting = Promise.allSettled([this.acting, task]);
+    return task;
+  }
+
+  async #perform(folderId, ids, action, to) {
     const { real, items, missing } = this.#split(folderId, ids);
     if (missing) return { ok: false, error: 'Repita a pesquisa e tente de novo.' };
+    const messages = [...real.map((id) => this.known(folderId, id)), ...items.map((i) => i.m)];
+    if (messages.some((m) => !m)) return { ok: false, error: 'Abra a pasta outra vez e repita.' };
+    if (to === FOLDER.inbox) for (const m of messages) this.returned.add(identity(m));
+    const result = await this.#actOn(folderId, { real, items }, action);
+    if (!result.ok) return result;
+    // Depois de apagar de vez não se anula nada anterior: pareceria que essa mensagem ia voltar.
+    if (to) this.moves = [...this.moves, { from: folderId, to, messages }].slice(-MAX_UNDO);
+    else this.moves = [];
+    return { ...result, undo: Boolean(to) };
+  }
+
+  async #actOn(folderId, { real, items }, action) {
     const results = await Promise.all([
       real.length ? this.#moveAway(folderId, real, () => action(folderId, real)) : { ok: true },
       items.length ? this.#moveFound(items, action) : { ok: true },
@@ -567,11 +711,13 @@ class Mailbox extends EventEmitter {
     const found = ids.map((id) => this.#searchItem(folderId, id)).filter(Boolean);
     const wanted = new Map([
       ...found.map((i) => [i.id, i.m]),
-      ...before.messages.filter((m) => ids.includes(m.id)).map((m) => [m.id, m]),
+      ...(before?.messages || []).filter((m) => ids.includes(m.id)).map((m) => [m.id, m]),
     ]);
+    // Mensagens abertas de um aviso ou noutra janela, que podem não estar na lista carregada.
+    const loose = new Map(ids.filter((id) => !wanted.has(id)).map((id) => [id, this.known(folderId, id)]));
     const hide = () => {
       const list = this.lists[folderId];
-      this.lists[folderId] = { ...list, messages: list.messages.filter((m) => !wanted.has(m.id)) };
+      if (list) this.lists[folderId] = { ...list, messages: list.messages.filter((m) => !wanted.has(m.id)) };
       for (const i of found) i.gone = true;
       this.emit('change');
     };
@@ -582,16 +728,15 @@ class Mailbox extends EventEmitter {
         // Nunca agir sobre uma lista antiga: os ids têm de continuar a ser as mesmas mensagens.
         if (Date.now() - (this.verified[folderId] || 0) > STALE_FOR_ACTIONS) {
           await this.#loadList(folderId);
-          for (const [id, m] of wanted) {
-            const now = this.#find(folderId, id);
-            if (!now) throw new SapoError('server', 'A mensagem já não está nesta pasta do webmail.');
-            if (now.subject !== m.subject || now.from.email !== m.from.email) {
-              throw new SapoError('server', 'A pasta mudou no webmail. Confirme a mensagem e tente de novo.');
-            }
-          }
+          for (const [id, m] of wanted) assertSame(this.#find(folderId, id), m);
           hide();
         }
+        const reach = loose.size ? await this.#confirm(folderId, loose) : 0;
         await action();
+        if (reach) {
+          const { messages } = await this.client.list(folderId, { count: reach });
+          if (messages.some((m) => loose.has(m.id))) throw new SapoError('server', 'O webmail não moveu a mensagem.');
+        }
         await this.#loadList(folderId);
         const left = [...wanted.keys()].filter((id) => this.#find(folderId, id));
         if (left.length) throw new SapoError('server', 'O webmail não moveu a mensagem.');
@@ -609,6 +754,18 @@ class Mailbox extends EventEmitter {
     });
   }
 
+  /** Confirma que estas mensagens ainda estão na pasta. Devolve quantas foi preciso listar. */
+  async #confirm(folderId, wanted) {
+    for (const count of [PAGE, FAR]) {
+      const { messages, total } = await this.client.list(folderId, { count });
+      const found = [...wanted].map(([id, m]) => [messages.find((x) => x.id === id), m]);
+      if (found.some(([now]) => !now) && messages.length < total && count < FAR) continue;
+      for (const [now, m] of found) assertSame(now, m);
+      return count;
+    }
+    return 0;
+  }
+
   #fail(err) {
     if (err.code === 'auth' || err.code === 'network') this.#handle(err);
     else this.emit('change');
@@ -622,7 +779,7 @@ class Mailbox extends EventEmitter {
   #markLocal(folderId, ids, read) {
     let delta = 0;
     for (const id of ids) {
-      const copies = [this.#find(folderId, id), this.#searchItem(folderId, id)?.m].filter((m) => m && m.unread === read);
+      const copies = [this.#find(folderId, id), this.#searchItem(folderId, id)?.m, this.opened.get(`${folderId}/${id}`)].filter((m) => m && m.unread === read);
       for (const m of copies) m.unread = !read;
       if (copies.length) delta += read ? -1 : 1;
     }
@@ -630,6 +787,14 @@ class Mailbox extends EventEmitter {
       this.unread[folderId] = Math.max(0, Number(this.unread[folderId]) + delta);
     }
     this.emit('change');
+  }
+}
+
+/** Nunca agir sobre um número que passou a ser de outra mensagem. */
+function assertSame(now, before) {
+  if (!now) throw new SapoError('server', 'A mensagem já não está nesta pasta do webmail.');
+  if (now.subject !== before.subject || now.from.email !== before.from.email) {
+    throw new SapoError('server', 'A pasta mudou no webmail. Confirme a mensagem e tente de novo.');
   }
 }
 

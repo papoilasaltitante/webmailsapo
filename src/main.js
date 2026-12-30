@@ -1,6 +1,6 @@
 'use strict';
 const {
-  app, BrowserWindow, Menu, Notification, dialog, ipcMain, powerMonitor, safeStorage, session, shell,
+  app, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, powerMonitor, safeStorage, session, shell,
 } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,8 +9,9 @@ const { Mailbox } = require('./mailbox');
 const { Search } = require('./search');
 const { createComposer } = require('./compose-window');
 const { Credentials, AutoLogin } = require('./auto-login');
+const { Unsent } = require('./unsent');
 const {
-  readJson, writeJson, writeFile, BodyStore, safeName, freeName, saveResponse,
+  readJson, writeJson, writeFile, BodyStore, safeName, freeName, saveResponse, explain,
 } = require('./storage');
 
 // Só em desenvolvimento se pode apontar a app para um servidor de teste.
@@ -39,6 +40,10 @@ let askingToQuit = false;
 let settings = {};
 let renewing = null;
 let lastSaved = null;   // último anexo gravado, para mostrar no Finder
+let unsent = null;      // cópias cifradas do que se está a escrever
+let recovered = false;  // já se ofereceu o que ficou por enviar da última vez
+const readers = new Map();     // id da página -> { win, folder, m }: mensagens abertas em janela própria
+const selections = new Map();  // id da página -> o que está selecionado nela
 
 const file = (name) => path.join(app.getPath('userData'), name);
 
@@ -199,13 +204,40 @@ function createMainWindow() {
     ...(settings.bounds || {}),
   });
   mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
-  restrictNavigation(mainWindow);
+  watchWindow(mainWindow);
   // No Mac, fechar a janela não termina a app: continua a verificar o correio.
   mainWindow.on('close', (e) => {
     saveSettings({ bounds: mainWindow.getNormalBounds() });
     if (isMac && !quitting) { e.preventDefault(); mainWindow.hide(); }
   });
   mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+/** Uma mensagem na sua própria janela. */
+function openReader(folderId, id) {
+  const m = mailbox.known(folderId, id);
+  if (!m) return;
+  const same = [...readers.values()].find((r) => r.folder === folderId && r.m.id === m.id);
+  if (same) { same.win.show(); same.win.focus(); return; }
+  const { x, y } = mainWindow.getBounds();
+  const offset = 60 + 24 * (readers.size % 8);
+  const win = new BrowserWindow({
+    x: x + offset, y: y + offset, width: 780, height: 680, minWidth: 420, minHeight: 320,
+    title: m.subject || '(sem assunto)', titleBarStyle: 'hiddenInset', backgroundColor: '#ffffff',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true },
+  });
+  const page = win.webContents.id;
+  readers.set(page, { win, folder: folderId, m });
+  win.on('closed', () => { readers.delete(page); selections.delete(page); });
+  win.loadFile(path.join(__dirname, 'ui', 'index.html'), { query: { solo: '1' } });
+  watchWindow(win);
+}
+
+const mailWindows = () => [mainWindow, ...[...readers.values()].map((r) => r.win)].filter(Boolean);
+
+function watchWindow(win) {
+  restrictNavigation(win);
+  win.webContents.on('context-menu', (_e, params) => pageMenu(win, params));
 }
 
 /** As janelas da app nunca saem das suas páginas: as ligações abrem no browser. */
@@ -258,7 +290,7 @@ function openWebmail(folderId, id) {
 // ---------- Anexos ----------
 
 /** Pergunta onde guardar, vai buscar os anexos ao webmail e grava-os. `index` null: todos. */
-async function saveAttachments(folderId, id, index) {
+async function saveAttachments(win, folderId, id, index) {
   const known = await mailbox.body(folderId, id);
   if (!known.ok) return known;
   const all = known.body.attachments;
@@ -269,14 +301,14 @@ async function saveAttachments(folderId, id, index) {
   let dir;
   let single = null;
   if (wanted.length === 1) {
-    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
       title: 'Guardar anexo', buttonLabel: 'Guardar', defaultPath: path.join(lastDir, safeName(all[wanted[0]].name)),
     });
     if (canceled || !filePath) return { ok: false, cancelled: true };
     single = filePath;
     dir = path.dirname(filePath);
   } else {
-    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Guardar anexos', buttonLabel: 'Guardar aqui', defaultPath: lastDir, properties: ['openDirectory', 'createDirectory'],
     });
     if (canceled || !filePaths[0]) return { ok: false, cancelled: true };
@@ -301,8 +333,9 @@ async function saveAttachments(folderId, id, index) {
     }
   } catch (err) {
     log(`anexo: ${err.code || err.name}`);
-    const reason = err instanceof SapoError ? err.message : `Não foi possível gravar o ficheiro (${err.message}).`;
-    return { ok: false, error: saved ? `Só ${saved} de ${wanted.length} anexos foram guardados. ${reason}` : reason };
+    const reason = err instanceof SapoError ? err.message : explain(err);
+    if (!saved) return { ok: false, error: reason };
+    return { ok: false, partial: true, error: `${saved === 1 ? 'Só 1 anexo foi guardado' : `Só ${saved} anexos foram guardados`}, de ${wanted.length}. ${reason}` };
   }
   return { ok: true, count: saved, folder: path.basename(dir), name: path.basename(lastSaved) };
 }
@@ -325,7 +358,7 @@ function onNewMail(messages) {
   }
   for (const m of messages) {
     notify(m.from.name || m.from.email || 'Mensagem nova', m.subject || '(sem assunto)', () => {
-      mainWindow.webContents.send('open-message', FOLDER.inbox, m.id);
+      mainWindow.webContents.send('open-message', FOLDER.inbox, m);
     });
   }
 }
@@ -335,7 +368,8 @@ let saveTimer = null;
 function onChange() {
   pushTimer ||= setTimeout(() => {
     pushTimer = null;
-    mainWindow?.webContents.send('state', mailbox.snapshot());
+    const snapshot = mailbox.snapshot();
+    for (const win of mailWindows()) win.webContents.send('state', snapshot);
     app.setBadgeCount(Number(mailbox.unread[FOLDER.inbox]) || 0);
   }, 30);
   saveTimer ||= setTimeout(saveCache, 2000);
@@ -388,7 +422,7 @@ async function saveCredentials(user, password) {
     await credentials.save(name, String(password));
   } catch (err) {
     log(`credenciais não guardadas: ${err.name}`);
-    return { ...readSettings(), error: `Não foi possível guardar. ${err.message}` };
+    return { ...readSettings(), error: `Não foi possível guardar. ${err.code ? explain(err) : err.message}` };
   }
   saveSettings({ loginBlock: null });
   if (loginWindow) loginWindow.restart(); else if (mailbox.status === 'login') onAuthNeeded();
@@ -405,10 +439,14 @@ function forgetCredentials() {
 
 function registerIpc() {
   const idList = (ids) => [].concat(ids).map(String).filter((id) => /^v?\d+$/.test(id));
-  const handle = (channel, fn) => ipcMain.handle(channel, (event, ...args) => {
-    if (event.senderFrame !== mainWindow?.webContents.mainFrame) throw new Error('origem não autorizada');
-    return fn(...args);
-  });
+  /** A janela que fez o pedido: só a principal e as de mensagens, e só a página da app dentro delas. */
+  const sender = (event) => {
+    const win = mailWindows().find((w) => w.webContents === event.sender);
+    if (!win || event.senderFrame !== win.webContents.mainFrame) throw new Error('origem não autorizada');
+    return win;
+  };
+  const handleIn = (channel, fn) => ipcMain.handle(channel, (event, ...args) => fn(sender(event), ...args));
+  const handle = (channel, fn) => handleIn(channel, (_win, ...args) => fn(...args));
 
   handle('state', () => mailbox.snapshot());
   handle('sync', () => mailbox.sync(openFolder));
@@ -419,13 +457,16 @@ function registerIpc() {
   handle('folder:order', (folderId, order) => mailbox.setOrder(String(folderId), order));
   handle('search', (folderId, field, text, opts) => mailbox.find(String(folderId), field === 'people' ? 'people' : 'all', text, opts));
   handle('message:body', (folderId, id) => mailbox.body(folderId, String(id)));
-  handle('attachments:save', (folderId, id, index) => saveAttachments(folderId, String(id), index === null ? null : Number(index)));
+  handle('message:images', (folderId, id, urls) => mailbox.images(folderId, String(id), [].concat(urls).filter((u) => typeof u === 'string').slice(0, 60)));
+  handle('message:window', (folderId, id) => openReader(String(folderId), String(id)));
+  handle('folder:preview', (folderId, ids) => { mailbox.preview(String(folderId), idList(ids)); });
+  handleIn('attachments:save', (win, folderId, id, index) => saveAttachments(win, folderId, String(id), index === null ? null : Number(index)));
   handle('attachments:reveal', () => { if (lastSaved) shell.showItemInFolder(lastSaved); });
   handle('message:read', (folderId, ids, read) => mailbox.setRead(folderId, idList(ids), Boolean(read)));
-  handle('message:remove', async (folderId, ids) => {
+  handleIn('message:remove', async (win, folderId, ids) => {
     const list = idList(ids);
     if (folderId === FOLDER.trash || folderId === FOLDER.spam) {
-      const { response } = await dialog.showMessageBox(mainWindow, {
+      const { response } = await dialog.showMessageBox(win, {
         type: 'warning', buttons: ['Apagar de vez', 'Cancelar'], defaultId: 1, cancelId: 1,
         message: list.length === 1 ? 'Apagar esta mensagem de vez?' : `Apagar ${list.length} mensagens de vez?`,
         detail: 'Nesta pasta, o SAPO Mail apaga definitivamente. Não é possível recuperar.',
@@ -435,6 +476,25 @@ function registerIpc() {
     return mailbox.remove(folderId, list);
   });
   handle('message:spam', (folderId, ids, isSpam) => mailbox.reportSpam(folderId, idList(ids), Boolean(isSpam)));
+  handle('message:restore', (folderId, ids) => mailbox.restore(folderId, idList(ids)));
+  handle('undo', () => mailbox.undoLast());
+  // Janelas de mensagens: o que mostram e, depois de apagar ou marcar spam, fecham com aviso na principal.
+  handleIn('window:message', (win) => {
+    const { folder, m } = readers.get(win.webContents.id);
+    return { folder, m };
+  });
+  handleIn('window:done', (win, text, canUndo) => {
+    mainWindow?.webContents.send('toast', String(text), Boolean(canUndo));
+    if (win !== mainWindow) win.destroy();
+  });
+  ipcMain.on('selection', (event, s) => {
+    selections.set(sender(event).webContents.id, s);
+    refreshMenu();
+  });
+  handleIn('menu:message', (win) => { Menu.buildFromTemplate(messageMenu(win)).popup({ window: win }); });
+  handleIn('menu:address', (win, email) => {
+    Menu.buildFromTemplate([{ label: 'Copiar endereço', click: () => clipboard.writeText(String(email)) }]).popup({ window: win });
+  });
   handle('webmail:open', (folderId, id) => openWebmail(folderId, id && String(id)));
   handle('login', () => login({ show: true }));
   handle('settings:read', readSettings);
@@ -449,7 +509,7 @@ function registerIpc() {
 
 async function logout() {
   const { response } = await dialog.showMessageBox(mainWindow, {
-    type: 'question', buttons: ['Terminar sessão', 'Cancelar'], defaultId: 0, cancelId: 1,
+    type: 'question', buttons: ['Terminar sessão', 'Cancelar'], defaultId: 1, cancelId: 1,
     message: 'Terminar a sessão do SAPO nesta app?',
     detail: 'As mensagens e os dados de acesso guardados neste Mac são removidos. No webmail nada é apagado.',
   });
@@ -457,6 +517,8 @@ async function logout() {
   if (response !== 0 || !await composer.closeAll()) return;
   await sapo.clearStorageData();
   fs.rmSync(file('sessao.bin'), { force: true });
+  for (const { win } of [...readers.values()]) win.destroy();
+  unsent.clear();
   forgetCredentials();
   bodies.clear();
   createMailbox({});
@@ -467,24 +529,93 @@ async function logout() {
 
 // ---------- Menus ----------
 
-function buildMenu() {
-  // Os atalhos só mexem nas mensagens quando a janela principal está à frente: ao escrever uma
-  // mensagem, ⌘⌫ apaga a linha e não a mensagem selecionada.
-  const send = (name) => () => {
-    const focused = BrowserWindow.getFocusedWindow();
-    if (focused && focused === mainWindow) mainWindow.webContents.send('command', name);
-    else if (!focused) showMain();
+let menuState = null;
+
+const NOTHING = { count: 0, kind: '', answer: false, unread: false, attachments: 0 };
+const isMail = (win) => Boolean(win) && mailWindows().includes(win);
+
+/** O menu depende da janela à frente e do que lá está selecionado; só se refaz quando isso muda. */
+function refreshMenu() {
+  const win = BrowserWindow.getFocusedWindow();
+  const where = isMail(win) ? 'mail' : composer?.owns(win) ? 'compose' : win ? 'other' : 'none';
+  const selection = (where === 'mail' && selections.get(win.webContents.id)) || NOTHING;
+  const next = JSON.stringify([where, selection]);
+  if (next === menuState) return;
+  menuState = next;
+  Menu.setApplicationMenu(buildMenu(where, selection));
+}
+
+/** Comandos sobre as mensagens selecionadas, para o menu do Mac e para o botão direito. */
+function messageCommands(s, send) {
+  const some = s.count > 0;
+  return {
+    reply: { label: 'Responder', accelerator: 'CmdOrCtrl+R', enabled: s.answer, click: send('reply') },
+    replyAll: { label: 'Responder a todos', accelerator: 'Shift+CmdOrCtrl+R', enabled: s.answer, click: send('reply_all') },
+    forward: { label: 'Reencaminhar', accelerator: 'Shift+CmdOrCtrl+F', enabled: s.answer, click: send('forward') },
+    remove: { label: 'Apagar', accelerator: 'CmdOrCtrl+Backspace', enabled: some, click: send('remove') },
+    spam: s.kind === 'trash'
+      ? { label: 'Repor na Caixa de Entrada', enabled: some, click: send('restore') }
+      : { label: s.kind === 'spam' ? 'Não é spam' : 'Marcar como spam', accelerator: 'Shift+CmdOrCtrl+J', enabled: some, click: send('spam') },
+    read: { label: `Marcar como ${s.unread ? 'lida' : 'não lida'}`, accelerator: 'Shift+CmdOrCtrl+U', enabled: some, click: send('toggle-read') },
+    save: { label: s.attachments === 1 ? 'Guardar anexo…' : 'Guardar anexos…', accelerator: 'CmdOrCtrl+S', enabled: s.attachments > 0, click: send('save-attachments') },
+    webmail: { label: s.kind === 'drafts' && s.count === 1 ? 'Continuar no webmail' : 'Abrir no webmail', accelerator: 'CmdOrCtrl+O', click: send('webmail') },
   };
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
+}
+
+function messageMenu(win) {
+  const s = selections.get(win.webContents.id) || NOTHING;
+  const c = messageCommands(s, (name) => () => win.webContents.send('command', name));
+  const line = { type: 'separator' };
+  const open = win === mainWindow && s.count === 1 && s.kind !== 'drafts'
+    ? [{ label: 'Abrir em janela própria', click: () => win.webContents.send('command', 'open') }] : [];
+  return [
+    ...(s.answer ? [c.reply, c.replyAll, c.forward, line] : []),
+    c.read, c.spam, ...(s.attachments ? [c.save] : []), line,
+    ...open, ...(s.count === 1 ? [c.webmail] : []), line, c.remove,
+  ];
+}
+
+/** Botão direito dentro de uma mensagem ou num campo de texto. */
+function pageMenu(win, { isEditable, editFlags, linkURL, selectionText, frame }) {
+  const items = [];
+  const address = /^mailto:([^?]+)/i.exec(linkURL)?.[1];
+  if (isEditable) {
+    items.push(
+      { role: 'cut', label: 'Cortar', enabled: editFlags.canCut }, { role: 'copy', label: 'Copiar', enabled: editFlags.canCopy },
+      { role: 'paste', label: 'Colar', enabled: editFlags.canPaste }, { role: 'selectAll', label: 'Selecionar tudo' },
+    );
+  } else {
+    if (selectionText.trim()) items.push({ role: 'copy', label: 'Copiar' });
+    if (address) items.push({ label: 'Copiar endereço', click: () => clipboard.writeText(decode(address)) });
+    else if (/^https?:/i.test(linkURL)) {
+      items.push({ label: 'Abrir ligação', click: () => openExternal(linkURL) }, { label: 'Copiar ligação', click: () => clipboard.writeText(linkURL) });
+    }
+    if (!items.length && frame && frame !== win.webContents.mainFrame) items.push(...messageMenu(win));
+  }
+  if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
+}
+
+function decode(text) {
+  try { return decodeURIComponent(text); } catch { return text; }
+}
+
+function buildMenu(where, selection) {
+  const front = () => BrowserWindow.getFocusedWindow();
+  // Os comandos vão para a janela de correio à frente. Ao escrever uma mensagem ficam inativos: aí,
+  // ⌘⌫ apaga a linha e não a mensagem selecionada na lista.
+  const send = (name) => () => { if (isMail(front())) front().webContents.send('command', name); };
+  const toMain = (name) => () => { showMain(); mainWindow.webContents.send('command', name); };
+  /** Editar texto numa janela qualquer; nas de correio, é a página que decide se é texto ou mensagens. */
+  const edit = (name, native) => () => { if (isMail(front())) send(name)(); else front()?.webContents[native](); };
+  const c = messageCommands(selection, send);
+  const writing = where === 'compose';
+  return Menu.buildFromTemplate([
     {
       label: 'Correio',
       submenu: [
         { role: 'about', label: 'Acerca do Correio' },
         { type: 'separator' },
-        {
-          label: 'Definições…', accelerator: 'CmdOrCtrl+,',
-          click: () => { showMain(); mainWindow.webContents.send('command', 'settings'); },
-        },
+        { label: 'Definições…', accelerator: 'CmdOrCtrl+,', click: toMain('settings') },
         { type: 'separator' },
         { label: 'Terminar sessão do SAPO…', click: logout },
         { type: 'separator' },
@@ -495,36 +626,45 @@ function buildMenu() {
     {
       label: 'Editar',
       submenu: [
-        { role: 'undo', label: 'Desfazer' }, { role: 'redo', label: 'Refazer' }, { type: 'separator' },
+        { label: 'Anular', accelerator: 'CmdOrCtrl+Z', click: edit('undo', 'undo') }, { role: 'redo', label: 'Refazer' }, { type: 'separator' },
         { role: 'cut', label: 'Cortar' }, { role: 'copy', label: 'Copiar' }, { role: 'paste', label: 'Colar' },
-        { role: 'selectAll', label: 'Selecionar tudo' }, { type: 'separator' },
-        { label: 'Procurar mensagens', accelerator: 'CmdOrCtrl+F', click: send('search') },
+        { label: 'Selecionar tudo', accelerator: 'CmdOrCtrl+A', click: edit('select-all', 'selectAll') }, { type: 'separator' },
+        { label: 'Procurar mensagens', accelerator: 'CmdOrCtrl+F', click: toMain('search') },
+      ],
+    },
+    {
+      label: 'Visualização',
+      submenu: [
+        { role: 'zoomIn', label: 'Aumentar', accelerator: 'CmdOrCtrl+Plus' },
+        { role: 'zoomOut', label: 'Diminuir', accelerator: 'CmdOrCtrl+-' },
+        { role: 'resetZoom', label: 'Tamanho original', accelerator: 'CmdOrCtrl+0' },
+        { type: 'separator' },
+        { role: 'togglefullscreen', label: 'Ecrã completo' },
       ],
     },
     {
       label: 'Mensagem',
       submenu: [
         { label: 'Nova mensagem', accelerator: 'CmdOrCtrl+N', click: () => composer.open() },
-        { label: 'Responder', accelerator: 'CmdOrCtrl+R', click: send('reply') },
-        { label: 'Responder a todos', accelerator: 'Shift+CmdOrCtrl+R', click: send('reply_all') },
-        { label: 'Reencaminhar', accelerator: 'Shift+CmdOrCtrl+F', click: send('forward') },
+        c.reply, c.replyAll, c.forward,
         { type: 'separator' },
-        { label: 'Obter mensagens novas', accelerator: 'Shift+CmdOrCtrl+N', click: () => mailbox.sync(openFolder) },
+        {
+          label: 'Obter mensagens novas', accelerator: 'Shift+CmdOrCtrl+N',
+          click: () => { if (mainWindow) mainWindow.webContents.send('command', 'sync'); else mailbox.sync(openFolder); },
+        },
         { type: 'separator' },
-        { label: 'Apagar', accelerator: 'CmdOrCtrl+Backspace', click: send('remove') },
-        { label: 'Marcar como spam / não é spam', accelerator: 'Shift+CmdOrCtrl+J', click: send('spam') },
-        { label: 'Marcar como lida / não lida', accelerator: 'Shift+CmdOrCtrl+U', click: send('toggle-read') },
+        c.remove, c.spam, c.read,
         { type: 'separator' },
-        { label: 'Guardar anexos…', accelerator: 'CmdOrCtrl+S', click: send('save-attachments') },
-        { label: 'Abrir no webmail', accelerator: 'CmdOrCtrl+O', click: send('webmail') },
+        writing ? { label: 'Guardar rascunho e fechar', accelerator: 'CmdOrCtrl+S', click: () => composer.save(front()) } : c.save,
+        { ...c.webmail, enabled: where === 'mail' },
       ],
     },
     {
       label: 'Janela',
+      ...(isMac ? { role: 'window' } : {}), // o macOS junta aqui a lista das janelas abertas
       submenu: [
         { label: 'Correio', accelerator: 'CmdOrCtrl+1', click: showMain },
         { role: 'minimize', label: 'Minimizar' }, { role: 'close', label: 'Fechar' },
-        { role: 'togglefullscreen', label: 'Ecrã completo' },
       ],
     },
     {
@@ -533,7 +673,7 @@ function buildMenu() {
         { label: 'Mostrar registo de diagnóstico', click: () => { log('registo aberto'); shell.showItemInFolder(file('diagnostico.log')); } },
       ],
     },
-  ]));
+  ]);
 }
 
 // ---------- Arranque ----------
@@ -547,8 +687,14 @@ function createMailbox(cache) {
   mailbox.on('change', onChange);
   mailbox.on('new-mail', onNewMail);
   mailbox.on('auth', onAuthNeeded);
+  mailbox.on('online', () => mailbox.sync(openFolder));
   mailbox.on('change', () => {
-    if (mailbox.status === 'ok' && !settings.loggedInOnce) saveSettings({ loggedInOnce: true });
+    if (mailbox.status !== 'ok') return;
+    if (!settings.loggedInOnce) saveSettings({ loggedInOnce: true });
+    if (!recovered) {
+      recovered = true;
+      composer.recover().catch((err) => log(`por enviar: ${err.name}`));
+    }
   });
 }
 
@@ -566,13 +712,22 @@ async function start() {
   await restoreSessionCookies();
   credentials = new Credentials(file('acesso.bin'));
   await credentials.load();
+  unsent = new Unsent(file('por-enviar'), {
+    encrypt: async (text) => {
+      if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('sem cifra');
+      return safeStorage.encryptStringAsync(text);
+    },
+    decrypt: async (data) => (await safeStorage.decryptStringAsync(data)).result,
+  });
   createMailbox(readJson(file('cache.json'), {}));
   composer = createComposer({
-    mailbox: () => mailbox, renewSession, restrictNavigation, log,
+    mailbox: () => mailbox, renewSession, restrictNavigation, log, unsent,
     onDone: (text) => mainWindow?.webContents.send('toast', text),
   });
   registerIpc();
-  buildMenu();
+  app.on('browser-window-focus', refreshMenu);
+  app.on('browser-window-blur', refreshMenu);
+  refreshMenu();
   createMainWindow();
   log(`arranque ${app.getVersion()} ${process.platform}/${process.arch}`);
   mailbox.sync(openFolder);

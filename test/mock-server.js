@@ -1,6 +1,6 @@
 'use strict';
 // Servidor de teste que imita o protocolo do webmail v7 do SAPO (login noutra origem, token,
-// viewport, showMessage, deleteMessages, reportSpam, flagMessages). Só é usado nos testes.
+// viewport, showMessage, deleteMessages, moveMessages, reportSpam, flagMessages). Só é usado nos testes.
 const http = require('node:http');
 const { FOLDER } = require('../src/sapo-client');
 
@@ -22,6 +22,7 @@ function createMock({ honourPeek = true } = {}) {
   const st = { folders: seed(), sessions: new Set(), sso: false, calls: [], failNext: null, next: 500, down: false, sort: {}, virtual: {}, nonce: {}, ignoreSliceStart: false,
     identities: [{ id: 'a1', fullname: 'Utilizador Teste', from_addr: 'utilizador@sapo.pt', bcc_addr: [], signature_html: '<p><b>Utilizador Teste</b><br>Lisboa</p>', default: true }],
     password: 'segredo', logins: [], captcha: false,
+    embedded: { 2: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64') },
     uploads: {}, replies: {}, forwardMode: 'attach', sent: [], drafts: [], sendMode: null };
   const unread = () => Object.fromEntries(Object.entries(st.folders).map(([k, v]) => [k, Object.values(v).filter((m) => !m.flags.includes('\\seen')).length]));
   const addr = ([p, b]) => ({ p, b, v: p ? `${p} <${b}>` : b });
@@ -96,6 +97,11 @@ function createMock({ honourPeek = true } = {}) {
       const data = Buffer.from(`conteúdo de ${st.folders[f][id].atc[i]}`);
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length, 'content-disposition': 'attachment' });
       res.end(data); return;
+    }
+    if (url.pathname === '/v7/imp/view.php') {
+      // Partes embutidas de uma mensagem. Sem elas, o webmail responde com uma página de erro.
+      const data = authed && st.embedded[url.searchParams.get('id')];
+      res.writeHead(200, { 'content-type': data ? 'image/png' : 'text/html' }); res.end(data || '<h1>Erro</h1>'); return;
     }
     const p = await body(req);
     const redirect = () => json({ response: { success: false, results: { redirect: `${webBase}/checkin/login.php` }, messages: { error: 'server_error' } } }, { 'X-PTMAIL-LOCATION': `${webBase}/checkin/login.php` });
@@ -188,11 +194,16 @@ function createMock({ honourPeek = true } = {}) {
       if (!(p.peek === '1' && honourPeek)) m.flags = ['\\seen', ...m.flags.filter((x) => x !== 'unseen')];
       const nonce = st.nonce[`${real}/${ids[0]}`] = ++st.next;
       const file = (name, i) => ({ id: i, description_raw: name, size: '12 KB', download_url: `imp/download.php?actionID=download_attach&id=${i}&buid=${ids[0]}&mailbox=${real}&t=${nonce}` });
+      const own = [FOLDER.sent, FOLDER.drafts].includes(real);
+      const me = ['Utilizador Teste', 'utilizador@sapo.pt'];
       json({ response: true, tasks: { 'imp:message': [{ mbox: p.view, buid: Number(p.buid), data: {
-        msgtext: m.msgtext, md: m.md, from: { addr: [addr(m.from)] }, to: { addr: [addr(['Eu', 'utilizador@sapo.pt'])] },
+        msgtext: m.msgtext, md: m.md, from: { addr: [addr(own ? me : m.from)] }, to: { addr: own ? [addr(m.from)] : (m.to || [me]).map(addr) },
         fulldate: `[${m.date} 10:00]`, cc: m.cc && { addr: [addr(m.cc)] }, atc: m.atc ? { list: m.atc.map(file) } : undefined } }] } });
     } else if (action === 'deleteMessages') {
       move(real, [FOLDER.trash, FOLDER.spam].includes(real) ? null : FOLDER.trash, ids);
+      json({ response: true, tasks: { 'imp:viewport': viewport(p.view) } });
+    } else if (action === 'moveMessages') {
+      move(real, p.mboxto, ids);
       json({ response: true, tasks: { 'imp:viewport': viewport(p.view) } });
     } else if (action === 'reportSpam') {
       move(real, p.spam === '1' ? FOLDER.spam : FOLDER.inbox, ids);

@@ -20,6 +20,8 @@ const WIDE_LIMIT = 1000;
 // O webmail só aceita reportar até 40 mensagens de spam de cada vez.
 const SPAM_LIMIT = 40;
 
+const MAX_IMAGE = 10 * 1024 ** 2;
+
 class SapoError extends Error {
   /** @param {'auth'|'network'|'server'} code */
   constructor(code, message) {
@@ -213,6 +215,7 @@ class SapoClient {
       html: data.msgtext || data.body || '',
       parts: (data.md || []).filter((p) => p[0] === 'html').map((p) => ({ id: p[1], html: p[2] || '' })),
       fullDate: String(data.fulldate || data.localdate || '').replace(/[[\]]/g, ''),
+      from: (data.from?.addr || []).map(toAddress)[0] || null,
       to: (data.to?.addr || []).map(toAddress),
       cc: (data.cc?.addr || []).map(toAddress),
       attachments: (data.atc?.list || []).map((a, i) => ({
@@ -241,6 +244,20 @@ class SapoClient {
       throw new SapoError('server', 'O SAPO Mail devolveu uma página em vez do anexo.');
     }
     return res;
+  }
+
+  /**
+   * Imagem embutida numa mensagem, como data:, ou null se o webmail não a der. O endereço vem do
+   * HTML da mensagem, por isso só se aceita o que o webmail usa para mostrar partes de mensagens.
+   */
+  async embedded(url) {
+    const target = embeddedUrl(url, this.base);
+    if (!target) return null;
+    const res = await this.#request('GET', target.pathname + target.search, null, { timeout: 60 * 1000 });
+    const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (res.status !== 200 || !/^image\/[a-z0-9.+-]+$/.test(type)) return null;
+    const data = Buffer.from(await res.arrayBuffer());
+    return data.length && data.length <= MAX_IMAGE ? `data:${type};base64,${data.toString('base64')}` : null;
   }
 
   // ---------- Enviar ----------
@@ -363,6 +380,10 @@ class SapoClient {
     await this.#mutate('reportSpam', folderId, ids, { spam: isSpam ? 1 : 0 }, { force: 1 });
   }
 
+  async move(folderId, toId, ids) {
+    await this.#mutate('moveMessages', folderId, ids, { mboxto: toId }, { force: 1 });
+  }
+
   async setRead(folderId, ids, read) {
     await this.#mutate('flagMessages', folderId, ids, {
       add: read ? 1 : 0, flags: JSON.stringify(['\\seen']),
@@ -475,11 +496,14 @@ class SapoClient {
 
 function toMessage(id, d) {
   const flags = (d.flag || []).map((f) => String(f).toLowerCase());
-  const from = Array.isArray(d.from) ? d.from[0] : d.from;
+  const people = [].concat(d.from || []);
   return {
     id: String(id),
     subject: d.subject || '',
-    from: toAddress(from),
+    from: toAddress(people[0]),
+    others: Math.max(0, people.length - 1),
+    // O webmail só junta esta etiqueta ("Para:" ou "De:") quando a pessoa não é a que a pasta faz esperar.
+    labelled: Boolean(d.fromlabel),
     date: d.date || '',
     dateRaw: d.dateRaw ?? null,
     size: d.size || '',
@@ -496,6 +520,15 @@ function toAddress(a) {
   if (typeof a === 'string') return { name: a, email: '' };
   const raw = a.v || a.raw || '';
   return { name: a.p || (a.b ? '' : raw), email: a.b || '' };
+}
+
+/** Endereço de uma parte de mensagem no webmail, ou null se for outra coisa qualquer. */
+function embeddedUrl(url, base) {
+  try {
+    const u = new URL(url, `${base}/v7/`);
+    const ours = u.origin === new URL(base).origin && /^\/v7\/(.+\/)?view\.php$/.test(u.pathname);
+    return ours && u.searchParams.get('actionID') === 'view_attach' ? u : null;
+  } catch { return null; }
 }
 
 /** [1,2,3,7] -> "1:3,7" */

@@ -18,12 +18,14 @@
     <button id="btn-attach" class="tool"><svg><use href="#i-clip"/></svg><span>Anexar</span></button>
     <button id="btn-send" disabled title="Enviar (⌘↩)"><svg><use href="#i-send"/></svg><span>Enviar</span></button>
   </header>
-  <p id="status" role="status" hidden></p>
+  <p id="status" hidden></p>
+  <p id="say" class="unseen" role="status"></p>
+  <p id="say-error" class="unseen" role="alert"></p>
   <form id="form">
     <label class="line" id="row-from" hidden><span>De</span><select id="from"></select></label>
-    <div class="line"><label for="to">Para</label><input id="to" class="people" autocomplete="off" spellcheck="false" autofocus><button type="button" id="btn-cc">Cc/Bcc</button></div>
-    <label class="line" id="row-cc" hidden><span>Cc</span><input id="cc" class="people" autocomplete="off" spellcheck="false"></label>
-    <label class="line" id="row-bcc" hidden><span title="Os outros destinatários não veem estes endereços">Bcc</span><input id="bcc" class="people" autocomplete="off" spellcheck="false"></label>
+    <div class="line"><label for="to">Para</label><input id="to" class="people" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggestions" autocomplete="off" spellcheck="false" autofocus><button type="button" id="btn-cc">Cc/Bcc</button></div>
+    <label class="line" id="row-cc" hidden><span>Cc</span><input id="cc" class="people" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggestions" autocomplete="off" spellcheck="false"></label>
+    <label class="line" id="row-bcc" hidden><span title="Os outros destinatários não veem estes endereços">Bcc</span><input id="bcc" class="people" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggestions" autocomplete="off" spellcheck="false"></label>
     <label class="line"><span>Assunto</span><input id="subject" autocomplete="off" spellcheck="true"></label>
     <ul id="files" hidden></ul>
     <textarea id="text" aria-label="Mensagem" spellcheck="true"></textarea>
@@ -34,6 +36,7 @@
     <div id="quote" hidden>
       <label><input type="checkbox" id="use-quote" checked> <span>Mensagem original</span></label>
       <iframe id="quote-preview" sandbox="allow-same-origin" title="Mensagem original"></iframe>
+      <p id="quote-note" hidden></p>
     </div>
   </form>
   <ul id="suggestions" role="listbox" aria-label="Sugestões" hidden></ul>

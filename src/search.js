@@ -146,4 +146,4 @@ function timestamp(m, now = new Date()) {
   return NaN;
 }
 
-module.exports = { Search, PAGE, timestamp };
+module.exports = { Search, PAGE, timestamp, identity };

@@ -5,7 +5,8 @@ const { toParagraphs, snippet } = require('../src/excerpt');
 const { SapoClient, FOLDER, toSequence } = require('../src/sapo-client');
 const { Mailbox } = require('../src/mailbox');
 const { timestamp } = require('../src/search');
-const { safeName, freeName, saveResponse } = require('../src/storage');
+const { safeName, freeName, saveResponse, explain } = require('../src/storage');
+const { Unsent } = require('../src/unsent');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -81,7 +82,7 @@ test('se o servidor marcar como lida ao espreitar, repõe e deixa de o fazer', a
 test('apagar move para o Lixo do webmail', async (t) => {
   const { box, mock } = await setup(t);
   await box.sync();
-  assert.deepEqual(await box.remove(FOLDER.inbox, ['101', '102']), { ok: true });
+  assert.deepEqual(await box.remove(FOLDER.inbox, ['101', '102']), { ok: true, undo: true });
   assert.deepEqual(inboxIds(mock), ['103', '104', '105']);
   assert.equal(Object.keys(mock.state.folders[FOLDER.trash]).length, 2);
   assert.deepEqual(box.lists[FOLDER.inbox].messages.map((m) => m.id), ['105', '104', '103']);
@@ -90,11 +91,11 @@ test('apagar move para o Lixo do webmail', async (t) => {
 test('spam e não é spam', async (t) => {
   const { box, mock } = await setup(t);
   await box.sync();
-  assert.deepEqual(await box.reportSpam(FOLDER.inbox, ['103'], true), { ok: true });
+  assert.deepEqual(await box.reportSpam(FOLDER.inbox, ['103'], true), { ok: true, undo: true });
   assert.equal(mock.state.calls.find((c) => c.action === 'reportSpam').spam, '1');
   const [id] = Object.keys(mock.state.folders[FOLDER.spam]);
   await box.openFolder(FOLDER.spam);
-  assert.deepEqual(await box.reportSpam(FOLDER.spam, [id], false), { ok: true });
+  assert.deepEqual(await box.reportSpam(FOLDER.spam, [id], false), { ok: true, undo: true });
   assert.equal(inboxIds(mock).length, 5);
 });
 
@@ -284,12 +285,12 @@ test('apagar um resultado apaga a mensagem certa, mesmo com os ids trocados', as
   // Chega entretanto outra mensagem que também coincide: todos os ids temporários avançam um.
   mock.state.folders[FOLDER.inbox][106] = { ...mock.state.folders[FOLDER.inbox][105], subject: 'Recibo novo' };
   mock.renumber();
-  assert.deepEqual(await box.remove(FOLDER.inbox, [target.id]), { ok: true });
+  assert.deepEqual(await box.remove(FOLDER.inbox, [target.id]), { ok: true, undo: true });
   assert.deepEqual(Object.values(mock.state.folders[FOLDER.trash]).map((m) => m.subject), ['Recibo 20']);
   assert.ok(!found(box).some((m) => m.subject === 'Recibo 20'));
   // Seleção mista: um resultado da lista carregada e um só da pesquisa.
   const mixed = found(box).filter((m) => ['Recibo 90', 'Recibo 10'].includes(m.subject)).map((m) => m.id);
-  assert.deepEqual(await box.reportSpam(FOLDER.inbox, mixed, true), { ok: true });
+  assert.deepEqual(await box.reportSpam(FOLDER.inbox, mixed, true), { ok: true, undo: true });
   assert.deepEqual(Object.values(mock.state.folders[FOLDER.spam]).map((m) => m.subject).sort(), ['Recibo 10', 'Recibo 90']);
 });
 
@@ -696,4 +697,172 @@ test('os dados de acesso só são escritos na página de login do SAPO', async (
   assert.deepEqual(await run('https://login.sapo.pt.exemplo.com'), [false, undefined]);
   assert.deepEqual(await run('http://login.sapo.pt'), [false, undefined]);
   assert.deepEqual(await run('https://login.sapo.pt', true), [false, undefined]);
+});
+
+// ---------- 1.4: anular, repor, ligação recuperada, imagens embutidas e textos por enviar ----------
+
+const subjects = (m, folder) => Object.values(m.state.folders[folder]).map((x) => x.subject);
+
+test('anular um apagar devolve a mensagem certa, mesmo havendo outra igual no Lixo', async (t) => {
+  const { box, mock } = await setup(t);
+  const inbox = mock.state.folders[FOLDER.inbox];
+  mock.state.folders[FOLDER.trash][400] = { ...inbox[104], md: [['html', 'x', 'cópia antiga']] };
+  await box.sync();
+  const news = []; box.on('new-mail', (m) => news.push(...m));
+  await box.remove(FOLDER.inbox, ['104', '102']);
+  const res = await box.undoLast();
+  assert.equal(res.ok, true);
+  assert.equal(res.folder, FOLDER.inbox);
+  assert.equal(res.ids.length, 2);
+  assert.deepEqual(subjects(mock, FOLDER.inbox).sort(), ['', 'Fatura de dezembro', 'Ganhou um prémio!!!', 'Orçamento da cozinha', 'Reunião de condomínio & contas']);
+  assert.deepEqual(Object.keys(mock.state.folders[FOLDER.trash]), ['400']);
+  assert.deepEqual(news, [], 'uma mensagem reposta não é correio novo');
+  assert.deepEqual(await box.undoLast(), { ok: false, empty: true });
+});
+
+test('anular spam avisa o filtro do SAPO; noutra pasta volta à pasta de origem', async (t) => {
+  const { box, mock } = await setup(t);
+  mock.state.folders.RmFtaWxpYQ[300] = { ...mock.state.folders[FOLDER.inbox][101], subject: 'Da família' };
+  await box.sync();
+  await box.reportSpam(FOLDER.inbox, ['103'], true);
+  assert.equal((await box.undoLast()).ok, true);
+  assert.equal(mock.state.calls.filter((c) => c.action === 'reportSpam').at(-1).spam, '0');
+  assert.ok(subjects(mock, FOLDER.inbox).includes('Ganhou um prémio!!!'));
+  await box.openFolder('RmFtaWxpYQ');
+  await box.reportSpam('RmFtaWxpYQ', ['300'], true);
+  assert.equal((await box.undoLast()).folder, 'RmFtaWxpYQ');
+  assert.deepEqual(subjects(mock, 'RmFtaWxpYQ'), ['Da família']);
+  assert.equal(mock.state.calls.find((c) => c.action === 'moveMessages').mboxto, 'RmFtaWxpYQ');
+});
+
+test('anular espera pela ação em curso e desfaz várias, da última para a primeira', async (t) => {
+  const { box, mock } = await setup(t);
+  await box.sync();
+  await box.remove(FOLDER.inbox, ['101']);
+  box.remove(FOLDER.inbox, ['104']);
+  await box.undoLast();
+  assert.deepEqual(subjects(mock, FOLDER.trash), ['Orçamento da cozinha']);
+  await box.undoLast();
+  assert.deepEqual(subjects(mock, FOLDER.trash), []);
+});
+
+test('repor do Lixo; depois de apagar de vez não há nada a anular', async (t) => {
+  const { box, mock } = await setup(t);
+  await box.sync();
+  await box.remove(FOLDER.inbox, ['101', '104']);
+  await box.openFolder(FOLDER.trash);
+  const [first, second] = box.lists[FOLDER.trash].messages.map((m) => m.id);
+  assert.deepEqual(await box.restore(FOLDER.trash, [first]), { ok: true, undo: true });
+  assert.equal(inboxIds(mock).length, 4);
+  assert.deepEqual(await box.remove(FOLDER.trash, [second]), { ok: true, undo: false });
+  assert.deepEqual(await box.undoLast(), { ok: false, empty: true });
+});
+
+test('se anular falhar, a mensagem fica onde estava e dá para tentar outra vez', async (t) => {
+  const { box, mock } = await setup(t);
+  await box.sync();
+  await box.remove(FOLDER.inbox, ['104']);
+  mock.state.failNext = 'moveMessages';
+  assert.deepEqual(await box.undoLast(), { ok: false, error: 'Operação indisponível.' });
+  assert.deepEqual(subjects(mock, FOLDER.trash), ['Fatura de dezembro']);
+  assert.equal((await box.undoLast()).ok, true);
+  await box.remove(FOLDER.inbox, [box.lists[FOLDER.inbox].messages[0].id]);
+  mock.state.folders[FOLDER.trash] = {};
+  assert.match((await box.undoLast()).error, /já não está na pasta Lixo/);
+});
+
+test('apagar uma mensagem que não está na lista carregada confirma primeiro que é a mesma', async (t) => {
+  const { box, mock } = await setup(t);
+  await box.sync();
+  await box.body(FOLDER.inbox, '104');
+  box.lists[FOLDER.inbox] = { ...box.lists[FOLDER.inbox], messages: box.lists[FOLDER.inbox].messages.filter((m) => m.id !== '104') };
+  const real = mock.state.folders[FOLDER.inbox][104];
+  mock.state.folders[FOLDER.inbox][104] = { ...real, subject: 'Outra' };
+  assert.match((await box.remove(FOLDER.inbox, ['104'])).error, /A pasta mudou/);
+  mock.state.folders[FOLDER.inbox][104] = real;
+  box.lists[FOLDER.inbox].messages = box.lists[FOLDER.inbox].messages.filter((m) => m.id !== '104');
+  assert.equal((await box.remove(FOLDER.inbox, ['104'])).ok, true);
+  assert.deepEqual(subjects(mock, FOLDER.trash), ['Fatura de dezembro']);
+  assert.match((await box.remove(FOLDER.inbox, ['999'])).error, /Abra a pasta outra vez/);
+});
+
+test('o aviso de falta de ligação desaparece no primeiro pedido que resulta', async (t) => {
+  const { box, mock } = await setup(t);
+  await box.sync();
+  let online = 0; box.on('online', () => { online++; });
+  mock.state.down = true;
+  await box.setRead(FOLDER.inbox, ['104'], true);
+  assert.equal(box.status, 'offline');
+  mock.state.down = false;
+  await box.setRead(FOLDER.inbox, ['104'], true);
+  assert.deepEqual([box.status, box.error, online], ['ok', null, 1]);
+});
+
+test('imagens embutidas: só do webmail, só imagens, e ficam guardadas com a mensagem', async (t) => {
+  const { box, mock } = await setup(t);
+  await box.sync();
+  await box.body(FOLDER.inbox, '101');
+  const url = (id, base = mock.base) => `${base}/v7/imp/view.php?actionID=view_attach&id=${id}&muid=x`;
+  const asked = [url(2), url(9), url(2, 'https://mau.example'), `${mock.base}/v7/imp/download.php?actionID=view_attach`];
+  const { ok, images } = await box.images(FOLDER.inbox, '101', asked);
+  assert.equal(ok, true);
+  assert.deepEqual(Object.keys(images), [url(2)]);
+  assert.match(images[url(2)], /^data:image\/png;base64,iVBOR/);
+  assert.deepEqual((await box.body(FOLDER.inbox, '101')).body.images, images);
+});
+
+test('pré-visualiza as mensagens à vista, para lá das primeiras 30', async (t) => {
+  const { box, mock } = await setup(t);
+  addOld(mock, 45);
+  await box.sync();
+  box.preview(FOLDER.inbox, ['3', '4']);
+  await until(() => box.snippets[`${FOLDER.inbox}/3`] !== undefined && box.snippets[`${FOLDER.inbox}/4`] !== undefined);
+  assert.equal(box.snippets[`${FOLDER.inbox}/6`], undefined);
+});
+
+test('erros ao escrever a mensagem dizem em que campo estão', () => {
+  assert.deepEqual(buildMessage({ to: 'a@x.pt', cc: 'marta@exemplo' }), { error: 'O endereço "marta@exemplo" não é válido.', field: 'cc', value: 'marta@exemplo' });
+  assert.equal(buildMessage({ to: '' }).field, 'to');
+});
+
+test('erros do sistema aparecem em português', () => {
+  assert.equal(explain(Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })), 'Não há espaço livre no disco.');
+  assert.doesNotMatch(explain(new Error('EWHATEVER: something')), /something/);
+});
+
+test('textos por enviar: cifrados, só a última versão, e nada depois de apagar', async (t) => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'correio-')), 'por-enviar');
+  t.after(() => fs.rmSync(path.dirname(dir), { recursive: true, force: true }));
+  const wait = [];
+  const cipher = {
+    encrypt: (s) => new Promise((r) => wait.push(() => r(Buffer.from(Buffer.from(s).toString('base64'))))),
+    decrypt: async (b) => Buffer.from(b.toString(), 'base64').toString(),
+  };
+  const unsent = new Unsent(dir, cipher);
+  const first = unsent.save('a1', { text: 'primeira' });
+  const second = unsent.save('a1', { text: 'segunda' });
+  wait[1](); await second; wait[0](); await first;
+  assert.deepEqual(await unsent.all(), [{ id: 'a1', message: { text: 'segunda' } }]);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'a1.bin'), 'utf8'), /segunda/);
+  const late = unsent.save('a1', { text: 'terceira' });
+  unsent.remove('a1');
+  wait[2](); await late;
+  assert.deepEqual(await unsent.all(), []);
+  fs.writeFileSync(path.join(dir, 'mau.bin'), 'x');
+  assert.deepEqual(await unsent.all(), []);
+});
+
+test('um resultado de pesquisa mantém o seu id fora da lista: a posição na pesquisa é outra mensagem', async (t) => {
+  const { mock, box } = await setup(t);
+  const inbox = mock.state.folders[FOLDER.inbox];
+  for (let i = 1; i <= 70; i++) inbox[i] = { subject: `Antiga ${i}`, from: [`C${i}`, `c${i}@exemplo.pt`], date: '01/02/2020', flags: ['\\seen'], msgtext: `<div>Texto ${i}</div>` };
+  await box.sync();
+  await box.find(FOLDER.inbox, 'text', 'antiga 3');
+  const item = box.search.items.at(-1);
+  assert.deepEqual([item.m.subject, item.m.id], ['Antiga 3', '11']);
+  const m = box.known(FOLDER.inbox, item.id);
+  assert.equal(m.id, item.id);
+  assert.match((await box.body(FOLDER.inbox, m.id)).body.html, /Texto 3</);
+  assert.equal((await box.remove(FOLDER.inbox, [m.id])).ok, true);
+  assert.deepEqual([Boolean(inbox[3]), Boolean(inbox[11])], [false, true]);
 });

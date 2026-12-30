@@ -69,4 +69,20 @@ async function saveResponse(res, target) {
   }
 }
 
-module.exports = { readJson, writeJson, writeFile, BodyStore, safeName, freeName, saveResponse };
+/** Os erros do sistema vêm em inglês: diz em português o que se pode resolver. */
+function explain(err) {
+  return {
+    ENOSPC: 'Não há espaço livre no disco.',
+    EDQUOT: 'Não há espaço livre no disco.',
+    EACCES: 'O macOS não deixa a app escrever nessa pasta. Escolha outra.',
+    EPERM: 'O macOS não deixa a app escrever nessa pasta. Escolha outra.',
+    EROFS: 'Esse disco só permite leitura. Escolha outra pasta.',
+    ENOENT: 'A pasta ou o ficheiro já não existe.',
+    ENAMETOOLONG: 'O nome do ficheiro é demasiado comprido.',
+    EIO: 'O disco deu um erro.',
+  }[err.code] || (/incompleta/.test(err.message) ? 'A transferência ficou a meio. Tente de novo.' : 'Ocorreu um erro inesperado. Tente de novo.');
+}
+
+module.exports = {
+  readJson, writeJson, writeFile, BodyStore, safeName, freeName, saveResponse, explain,
+};

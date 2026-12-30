@@ -13,5 +13,5 @@ contextBridge.exposeInMainWorld('composer', {
   changed: (content) => ipcRenderer.send('compose:content', content),
   onProgress: (fn) => ipcRenderer.on('compose:progress', (_e, text) => fn(text)),
   onBusy: (fn) => ipcRenderer.on('compose:busy', (_e, on) => fn(on)),
-  onFailed: (fn) => ipcRenderer.on('compose:failed', (_e, text) => fn(text)),
+  onFailed: (fn) => ipcRenderer.on('compose:failed', (_e, result) => fn(result)),
 });

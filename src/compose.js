@@ -59,18 +59,19 @@ const formatPeople = (people) => people.map(({ name, email }) => (name && !/[,;"
 
 /**
  * Valida e converte. `draft` aceita uma mensagem sem destinatários.
- * @returns {{ error: string } | { message: object }}
+ * @returns {{ error: string, field?: string, value?: string } | { message: object }} `field` e
+ *   `value` dizem em que campo está o problema e o que lá está errado
  */
 function buildMessage(input, { files = [], maxRecipients = MAX_RECIPIENTS, draft = false } = {}) {
   const out = {};
   for (const field of ['to', 'cc', 'bcc']) {
     const { emails, invalid } = parseRecipients(input[field]);
-    if (invalid.length) return { error: `O endereço "${invalid[0]}" não é válido.` };
+    if (invalid.length) return { error: `O endereço "${invalid[0]}" não é válido.`, field, value: invalid[0] };
     out[field] = emails;
   }
   const count = out.to.length + out.cc.length + out.bcc.length;
-  if (!count && !draft) return { error: 'Indique pelo menos um destinatário.' };
-  if (count >= maxRecipients) return { error: `O SAPO Mail não aceita ${maxRecipients} ou mais destinatários por mensagem.` };
+  if (!count && !draft) return { error: 'Indique pelo menos um destinatário.', field: 'to' };
+  if (count >= maxRecipients) return { field: 'to', error: `O SAPO Mail não aceita ${maxRecipients} ou mais destinatários por mensagem.` };
   const problem = checkFiles(files);
   if (problem) return { error: problem };
   return {

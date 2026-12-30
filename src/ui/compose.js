@@ -7,6 +7,8 @@ let identity = null;
 let contacts = [];
 let options = [];   // sugestões à vista: { email, name }
 let choice = 0;
+let restored = null; // o que ficou por enviar da última vez
+let focused = null;  // onde estava o foco antes de a janela ficar ocupada
 let doubt = false;  // não se sabe se a última tentativa seguiu: o aviso fica à vista
 
 // ---------- Conteúdo ----------
@@ -15,7 +17,7 @@ function content() {
   return {
     to: $('to').value, cc: $('cc').value, bcc: $('bcc').value, subject: $('subject').value, text: $('text').value,
     from: identity && { index: identity.index, email: identity.email },
-    signature: $('use-signature').checked ? identity?.signature || '' : '', quoted: $('use-quote').checked,
+    signature: $('use-signature').checked ? identity?.signature || '' : '', quoted: $('use-quote').checked, signed: $('use-signature').checked,
   };
 }
 
@@ -29,7 +31,12 @@ function setIdentity(next) {
   if (next?.signature) {
     const frame = $('signature-preview');
     frame.onload = () => { frame.style.height = `${Math.min(140, frame.contentDocument.documentElement.scrollHeight)}px`; };
-    frame.srcdoc = `<style>body{margin:8px;font:13px -apple-system,system-ui,sans-serif}</style>${next.signature}`;
+    // Uma assinatura com cores ou imagens próprias vê-se sobre branco, como a vai ver quem a recebe.
+    const paper = /color|background|<img/i.test(next.signature);
+    frame.classList.toggle('paper', paper);
+    const theme = paper ? 'background:#fff;color:#111;color-scheme:light' : 'color-scheme:light dark;background:#fff;color:#596157';
+    frame.srcdoc = `<!DOCTYPE html><meta charset="utf-8"><style>:root{${theme}}${paper ? '' : '@media(prefers-color-scheme:dark){:root{background:#1c1e1b;color:#a6aea3}}'}
+body{margin:${paper ? '8px' : '4px 0'};font:13px/1.4 -apple-system,system-ui,sans-serif}</style>${next.signature}`;
   }
 }
 
@@ -41,9 +48,21 @@ function showQuote(html) {
   $('quote').hidden = !html;
   const doc = new DOMParser().parseFromString(html, 'text/html');
   doc.querySelectorAll('script, iframe, frame, object, embed, link, meta, base').forEach((n) => n.remove());
+  let remote = 0;
+  let others = 0;
+  for (const img of doc.querySelectorAll('img')) {
+    const src = img.getAttribute('src') || '';
+    if (/^data:/i.test(src)) continue;
+    const tiny = ['width', 'height'].some((side) => img.hasAttribute(side) && Number.parseInt(img.getAttribute(side), 10) <= 2);
+    if (tiny) { img.remove(); continue; }
+    if (/^(https?:)?\/\//i.test(src)) remote++; else others++;
+    img.replaceWith(Object.assign(doc.createElement('span'), { className: 'correio-imagem', textContent: img.alt.trim() || 'imagem' }));
+  }
+  $('quote-note').hidden = !(remote + others);
+  $('quote-note').textContent = others ? 'As imagens não são carregadas aqui.' : 'As imagens seguem na mensagem, mas não são carregadas aqui.';
   $('quote-preview').srcdoc = `<!DOCTYPE html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
-<style>body{margin:10px 12px;font:13px/1.5 -apple-system,system-ui,sans-serif;overflow-wrap:anywhere}blockquote{margin:0 0 0 8px;padding-left:10px;border-left:2px solid #ccc}</style>${doc.body.innerHTML}`;
+<style>body{margin:10px 12px;font:13px/1.5 -apple-system,system-ui,sans-serif;overflow-wrap:anywhere}blockquote{margin:0 0 0 8px;padding-left:10px;border-left:2px solid #ccc}.correio-imagem{display:inline-block;margin:2px 0;padding:6px 12px;border-radius:4px;background:#eceeea;color:#596157;font-size:12px}</style>${doc.body.innerHTML}`;
 }
 
 /** Resposta ou reencaminhamento: preenche a janela com o que o webmail preparou. */
@@ -51,7 +70,8 @@ async function loadSource(type) {
   setBusy(true);
   status('A preparar a mensagem…');
   const s = await api.source();
-  if (!s.ok) { status(s.error, true); return; }
+  if (!s.ok) { status(s.error, 'error'); return; }
+  if (s.lost) { restored.lost = true; setBusy(false); restore(); return; }
   const at = identities.findIndex((i) => i.index === Number(s.identity));
   if (s.identity !== null && at >= 0) { $('from').selectedIndex = at; setIdentity(identities[at]); }
   $('to').value = s.to;
@@ -67,6 +87,32 @@ async function loadSource(type) {
   setBusy(false);
   const first = type === 'forward' ? $('to') : $('text');
   first.focus();
+  if (restored) restore();
+}
+
+/** Repõe o que ficou por enviar da última vez que a app fechou. */
+function restore() {
+  const problem = restored.lost ? 'A mensagem original já não está disponível: a citação e os anexos dela não seguem.' : '';
+  const c = restored.content;
+  for (const id of ['to', 'cc', 'bcc', 'subject', 'text']) $(id).value = c[id] || '';
+  if (c.cc || c.bcc) showCc();
+  const at = identities.findIndex((i) => i.index === c.from?.index);
+  if (at >= 0) { $('from').selectedIndex = at; setIdentity(identities[at]); }
+  $('use-signature').checked = c.signed !== false;
+  $('use-quote').checked = c.quoted !== false;
+  setTitle();
+  if (!restored.error) {
+    const why = restored.sending
+      ? 'A app fechou enquanto esta mensagem era enviada. Veja nos Enviados se já seguiu.'
+      : 'Esta mensagem ficou por enviar da última vez.';
+    status(problem ? `${why} ${problem}` : why, problem || restored.sending ? 'warn' : '');
+  }
+  $('text').focus();
+}
+
+/** O assunto no título distingue as janelas no menu Janela e na Dock. */
+function setTitle() {
+  document.title = $('subject').value.trim() || $('title').textContent;
 }
 
 function showCc() {
@@ -75,14 +121,33 @@ function showCc() {
   $('btn-cc').hidden = true;
 }
 
-function status(text, isError = false) {
+/** `kind`: 'error' (não foi feito), 'warn' (convém confirmar) ou vazio. */
+function status(text, kind = '') {
   $('status').hidden = !text;
   $('status').textContent = text || '';
-  $('status').classList.toggle('error', isError);
+  $('status').className = kind;
+  // Esvazia primeiro, para um leitor de ecrã voltar a anunciar um erro repetido.
+  for (const id of ['say', 'say-error']) $(id).textContent = '';
+  if (text) setTimeout(() => { $(kind === 'error' ? 'say-error' : 'say').textContent = text; }, 50);
+}
+
+/** Leva ao campo com o problema e seleciona o que lá está errado. */
+function showProblem({ error, field, value }) {
+  status(error, 'error');
+  if (!field) return;
+  if (field !== 'to') showCc();
+  const input = $(field);
+  input.setAttribute('aria-invalid', 'true');
+  input.setAttribute('aria-describedby', 'status');
+  input.focus();
+  const at = value ? input.value.indexOf(value) : -1;
+  if (at >= 0) input.setSelectionRange(at, at + value.length);
 }
 
 function setBusy(on) {
+  if (on && !$('form').inert) focused = document.activeElement;
   $('form').inert = on;
+  if (!on && focused?.isConnected && document.activeElement === document.body) focused.focus();
   $('btn-send').disabled = on;
   $('btn-attach').disabled = on;
 }
@@ -96,8 +161,9 @@ async function send() {
   const res = await api.send(content());
   setBusy(false);
   doubt = Boolean(res.doubt) || (doubt && Boolean(res.cancelled));
-  if (res.error || !doubt) status(res.error, true);
-  else status('Não foi possível confirmar se a mensagem seguiu da primeira vez.', true);
+  if (doubt) status(res.error || 'Não foi possível confirmar se a mensagem seguiu da primeira vez.', 'warn');
+  else if (res.error) showProblem(res);
+  else status('');
 }
 
 // ---------- Anexos ----------
@@ -115,7 +181,7 @@ function showFiles({ files, error }) {
     li.append(name, size, remove);
     return li;
   }));
-  status(error, true);
+  status(error, 'error');
 }
 
 // ---------- Sugestões de endereços ----------
@@ -139,8 +205,11 @@ function suggest(input) {
 
 function drawSuggestions(input) {
   $('suggestions').hidden = !options.length;
+  input.setAttribute('aria-expanded', String(Boolean(options.length)));
+  if (options.length) input.setAttribute('aria-activedescendant', `suggestion-${choice}`); else input.removeAttribute('aria-activedescendant');
   $('suggestions').replaceChildren(...options.map((c, i) => {
     const li = document.createElement('li');
+    li.id = `suggestion-${i}`;
     li.setAttribute('role', 'option');
     li.setAttribute('aria-selected', i === choice);
     li.append(c.name ? `${c.name} ` : '', Object.assign(document.createElement('span'), { textContent: c.email }));
@@ -160,6 +229,10 @@ function accept(input, { name, email }) {
 function hideSuggestions() {
   options = [];
   $('suggestions').hidden = true;
+  for (const input of document.querySelectorAll('.people')) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
 }
 
 for (const input of document.querySelectorAll('.people')) {
@@ -180,7 +253,12 @@ for (const input of document.querySelectorAll('.people')) {
 // ---------- Ligações ----------
 
 $('form').addEventListener('submit', (e) => e.preventDefault());
-$('form').addEventListener('input', () => { api.changed(content()); if (!doubt) status(''); });
+$('form').addEventListener('input', (e) => {
+  api.changed(content());
+  setTitle();
+  e.target.removeAttribute('aria-invalid');
+  if (!doubt) status('');
+});
 $('from').onchange = () => { setIdentity(identities[$('from').selectedIndex]); api.changed(content()); };
 $('btn-cc').onclick = () => { showCc(); $('cc').focus(); };
 $('btn-send').onclick = send;
@@ -200,7 +278,7 @@ document.addEventListener('drop', async (e) => {
 // O progresso e a resposta vêm por canais diferentes: se chegar depois dela, já não interessa.
 api.onProgress((text) => { if ($('form').inert) status(text); });
 api.onBusy(setBusy);
-api.onFailed((text) => { setBusy(false); status(text, true); });
+api.onFailed((result) => { setBusy(false); showProblem(result); });
 
 api.info().then(async (info) => {
   $('title').textContent = info.title;
@@ -211,6 +289,15 @@ api.info().then(async (info) => {
   $('from').replaceChildren(...identities.map((i) => new Option(i.name ? `${i.name} <${i.email}>` : i.email)));
   $('from').selectedIndex = Math.max(0, identities.findIndex((i) => i.default));
   setIdentity(identities[$('from').selectedIndex] || null);
-  if (info.type === 'new') $('btn-send').disabled = false; else await loadSource(info.type);
+  restored = info.restored;
+  if (info.type !== 'new') await loadSource(info.type);
+  else {
+    $('btn-send').disabled = false;
+    if (restored) {
+      showFiles(restored);
+      restore();
+    }
+  }
+  setTitle();
   api.changed(content());
 });
