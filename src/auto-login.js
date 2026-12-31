@@ -1,11 +1,11 @@
 'use strict';
 // Utilizador e palavra-passe guardados nas Definições, e o seu uso na página de login do SAPO.
-const { safeStorage } = require('electron');
 const fs = require('node:fs');
+const cipher = require('./cipher');
 const { writeFile } = require('./storage');
 
 /**
- * Os dados ficam cifrados com uma chave que só existe no Porta-chaves do macOS. Se a cifra não
+ * Os dados ficam cifrados com uma chave que só existe no porta-chaves do sistema. Se a cifra não
  * estiver disponível não se guarda nada: nunca ficam legíveis no disco nem passam pela interface.
  */
 class Credentials {
@@ -22,15 +22,13 @@ class Credentials {
   async read() {
     if (!fs.existsSync(this.file)) return null;
     try {
-      const { result } = await safeStorage.decryptStringAsync(fs.readFileSync(this.file));
-      const { user, password } = JSON.parse(result);
+      const { user, password } = JSON.parse(await cipher.decrypt(fs.readFileSync(this.file)));
       return user && password ? { user, password } : null;
     } catch { return null; }
   }
 
   async save(user, password) {
-    if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('O Porta-chaves do macOS não está disponível.');
-    writeFile(this.file, await safeStorage.encryptStringAsync(JSON.stringify({ user, password })));
+    writeFile(this.file, await cipher.encrypt(JSON.stringify({ user, password })));
     this.user = user;
     this.version += 1;
   }

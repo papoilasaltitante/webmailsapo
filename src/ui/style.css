@@ -28,7 +28,8 @@ iframe.reached { outline: 2px solid var(--ink); outline-offset: -2px; }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 #sidebar { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-#sidebar > .drag { height: 52px; flex: none; }
+#sidebar > .drag { height: 10px; flex: none; }
+.mac #sidebar > .drag { height: 52px; } /* espaço para os botões da janela */
 #btn-compose { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0 10px 12px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-weight: 600; white-space: nowrap; }
 #btn-compose svg { color: var(--ink); }
 #btn-compose:hover { background: var(--hover); }
@@ -161,7 +162,7 @@ h1 { font-size: var(--reading); line-height: 1.25; }
 /* Uma mensagem na sua própria janela. */
 body.solo { grid-template-columns: minmax(0, 1fr); }
 .solo :is(#sidebar, #list-pane) { display: none; }
-.solo #reader > .bar { padding-left: 84px; }
+.mac .solo #reader > .bar { padding-left: 84px; }
 
 @media (max-width: 1080px) {
   body:not(.solo) { grid-template-columns: 170px 290px minmax(0, 1fr); }

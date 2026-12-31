@@ -1,15 +1,17 @@
 {
   "name": "correio",
   "productName": "Correio",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
-  "description": "Cliente de correio para Mac que lê o SAPO Mail através do webmail.",
+  "description": "Cliente de correio para Mac e Linux que lê o SAPO Mail através do webmail.",
   "main": "src/main.js",
+  "desktopName": "correio.desktop",
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "e2e": "node test/e2e.js && node test/e2e-uso.js",
-    "dist": "node scripts/build-mac.js"
+    "dist": "node scripts/build-mac.js",
+    "dist:linux": "node scripts/build-linux.js"
   },
   "engines": {
     "node": ">=22.12"

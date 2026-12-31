@@ -1,5 +1,6 @@
 body.compose { display: flex; flex-direction: column; }
-.compose .bar { padding-left: 84px; }
+.compose .bar { padding-left: 18px; }
+.mac .compose .bar { padding-left: 84px; }
 .compose h1 { flex: 1; }
 #btn-send { display: flex; align-items: center; gap: 7px; padding: 5px 14px; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-text); font-weight: 600; }
 #btn-send:hover:not(:disabled) { filter: brightness(1.08); }

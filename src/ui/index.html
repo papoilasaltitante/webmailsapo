@@ -102,7 +102,7 @@
     <label class="setting">Ir buscar mensagens novas a cada <input id="set-minutes" type="number" step="1" aria-describedby="set-hint"> minutos</label>
     <p id="set-hint"></p>
     <label class="setting"><input id="set-notify" type="checkbox"> Avisar quando chegam mensagens novas</label>
-    <label class="setting"><input id="set-login" type="checkbox"> Abrir ao iniciar o Mac</label>
+    <label class="setting"><input id="set-login" type="checkbox"> <span id="set-login-text"></span></label>
     <fieldset>
       <legend>Entrar no SAPO sem me perguntar</legend>
       <label class="field"><span>Utilizador</span><input id="cred-user" autocomplete="off" spellcheck="false" placeholder="email ou telemóvel"></label>
@@ -115,6 +115,7 @@
   <div id="toast" hidden><span></span><button hidden></button></div>
   <p id="say" class="unseen" role="status"></p>
   <p id="say-error" class="unseen" role="alert"></p>
+  <script src="platform.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

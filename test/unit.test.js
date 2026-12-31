@@ -866,3 +866,18 @@ test('um resultado de pesquisa mantém o seu id fora da lista: a posição na pe
   assert.equal((await box.remove(FOLDER.inbox, [m.id])).ok, true);
   assert.deepEqual([Boolean(inbox[3]), Boolean(inbox[11])], [false, true]);
 });
+
+test('arranque automático em Linux: ficheiro .desktop com o caminho escapado', (t) => {
+  const autostart = require('../src/autostart');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'correio-'));
+  const before = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = dir;
+  t.after(() => { if (before === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = before; fs.rmSync(dir, { recursive: true }); });
+  assert.equal(autostart.enabled(), false);
+  autostart.set(true, '/opt/Meu Correio/correio');
+  assert.match(fs.readFileSync(path.join(dir, 'autostart', 'correio.desktop'), 'utf8'), /^Exec="\/opt\/Meu Correio\/correio"$/m);
+  assert.equal(autostart.enabled(), true);
+  autostart.set(false);
+  assert.equal(autostart.enabled(), false);
+  assert.equal(autostart.quote('/a$b%c'), '"/a\\\\$b%%c"');
+});

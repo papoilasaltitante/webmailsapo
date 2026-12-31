@@ -1,11 +1,22 @@
 # Correio
 
-App para Mac que mostra o SAPO Mail como um cliente de correio clássico, sem IMAP nem POP3.
+App para Mac e Linux que mostra o SAPO Mail como um cliente de correio clássico, sem IMAP nem POP3.
 Projeto pessoal, sem ligação ao SAPO.
 
 Faz os mesmos pedidos que o webmail em `mail.sapo.pt` faz: listar, abrir, procurar, escrever, responder, reencaminhar, apagar, marcar spam e marcar como lida.
 
-## Instalar
+## Instalar no Linux (Ubuntu, Debian, Mint, 64 bits)
+
+1. Crie o `.deb` com `npm run dist:linux` (ver [Desenvolver](#desenvolver)).
+2. `sudo apt install ./correio_<versão>_amd64.deb`, e o mesmo para atualizar. Para remover: `sudo apt remove correio`.
+3. Abra o Correio no menu das aplicações.
+
+Em Linux os atalhos usam Ctrl em vez de ⌘ (⇧⌘R é Ctrl+Shift+R), Delete apaga e Ctrl+U marca como lida ou não lida.
+Fechar a janela deixa a app a verificar o correio: volte a abri-la no menu das aplicações, ou saia com Ctrl+Q.
+A sessão e a palavra-passe ficam cifradas com o porta-chaves do sistema (GNOME Keyring ou KWallet); sem ele não se guardam.
+Os dados ficam em `~/.config/Correio`.
+
+## Instalar no Mac
 
 1. Crie o `Correio-arm64.zip` (ver [Desenvolver](#desenvolver); a app construída não está no repositório), descomprima-o e arraste `Correio.app` para Aplicações.
 2. Na primeira vez o macOS bloqueia a app, porque não foi verificada pela Apple. Vá a Definições do Sistema →
@@ -66,6 +77,7 @@ npm start          # abre a app
 npm test           # testes do cliente e da sincronização
 npm run e2e        # percursos completos contra um servidor de teste (precisa do Playwright)
 npm run dist       # cria dist/Correio-<arquitetura>.zip (npm run dist x64 para Intel)
+npm run dist:linux # cria dist/correio_<versão>_amd64.deb (precisa do dpkg-deb)
 ```
 
 O SAPO não publica esta API. Se mudar o webmail, o ficheiro a ajustar é `src/sapo-client.js`.

@@ -171,7 +171,7 @@ function renderBanner() {
 function emptyList(data, rows) {
   if (!data) {
     const why = {
-      offline: 'Esta pasta ainda não foi guardada neste Mac.',
+      offline: `Esta pasta ainda não foi guardada ${words.here}.`,
       login: 'Entre no SAPO Mail para ver esta pasta.',
       error: 'Não foi possível abrir esta pasta.',
     }[state.status];
@@ -365,10 +365,10 @@ function renderTools() {
     attr($(b), 'aria-label', title.replace(/ \(.*/, ''));
     attr($(b), 'title', title);
   };
-  if (spam) label('btn-spam', 'not-spam', 'Não é spam', 'Não é spam (⇧⌘J)');
-  else label('btn-spam', 'spam', 'Spam', 'Marcar como spam (⇧⌘J)');
-  if (unread) label('btn-read', 'read', 'Lida', 'Marcar como lida (⇧⌘U)');
-  else label('btn-read', 'unread', 'Não lida', 'Marcar como não lida (⇧⌘U)');
+  if (spam) label('btn-spam', 'not-spam', 'Não é spam', keys('Não é spam (⇧⌘J)'));
+  else label('btn-spam', 'spam', 'Spam', keys('Marcar como spam (⇧⌘J)'));
+  if (unread) label('btn-read', 'read', 'Lida', keys('Marcar como lida (⇧⌘U)'));
+  else label('btn-read', 'unread', 'Não lida', keys('Marcar como não lida (⇧⌘U)'));
 
   // O menu do Mac só mostra ativo o que se pode fazer agora.
   const selection = {
@@ -773,7 +773,7 @@ async function saveAttachments(index) {
   if (res.cancelled) return;
   if (res.partial) { toast(res.error, { error: true }); return; }
   if (!res.ok) { fail(index === null ? 'Os anexos não foram guardados.' : 'O anexo não foi guardado.', res); return; }
-  toast(res.count === 1 ? `"${res.name}" guardado em ${res.folder}.` : `${res.count} anexos guardados em ${res.folder}.`, { action: { label: 'Mostrar no Finder', run: api.revealSaved } });
+  toast(res.count === 1 ? `"${res.name}" guardado em ${res.folder}.` : `${res.count} anexos guardados em ${res.folder}.`, { action: { label: words.reveal, run: api.revealSaved } });
 }
 
 /** Responde-se a uma mensagem de cada vez; um rascunho acaba-se no webmail. */
@@ -865,8 +865,8 @@ function showCredentials(s) {
     extra: 'O SAPO pediu mais uma confirmação (código ou imagem). Entre uma vez à mão para voltarem a ser usados.',
   }[s.loginBlock];
   credentialsState(problem || (s.user
-    ? 'Guardados e cifrados com o Porta-chaves do macOS. São usados quando o SAPO pedir para entrar.'
-    : 'Opcional. Ficam cifrados com o Porta-chaves do macOS e só são escritos na página de login do SAPO.'), Boolean(problem));
+    ? `Guardados e cifrados com ${words.keychain}. São usados quando o SAPO pedir para entrar.`
+    : `Opcional. Ficam cifrados com ${words.keychain} e só são escritos na página de login do SAPO.`), Boolean(problem));
 }
 
 /** Devolve true se ficaram guardados. */
@@ -892,6 +892,7 @@ async function closeSettings() {
   $('settings').close();
 }
 
+$('set-login-text').textContent = words.startup;
 async function openSettings() {
   const s = await api.settings();
   showSettings(s);

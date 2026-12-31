@@ -8,6 +8,7 @@ const { buildMessage, checkFiles, describeFile, formatPeople } = require('./comp
 const { formatSize } = require('./sapo-client');
 const { Search } = require('./search');
 const { explain } = require('./storage');
+const { frame } = require('./frame');
 
 const KEEP_EVERY = 2000; // ms entre cópias locais do que se está a escrever
 
@@ -36,7 +37,7 @@ function createComposer({ mailbox, renewSession, restrictNavigation, onDone, log
     const type = original && TITLES[original.type] ? original.type : 'new';
     const win = new BrowserWindow({
       width: 720, height: type === 'new' ? 600 : 740, minWidth: 480, minHeight: 380, title: TITLES[type],
-      titleBarStyle: 'hiddenInset', backgroundColor: '#ffffff',
+      ...frame, backgroundColor: '#ffffff',
       webPreferences: { preload: path.join(__dirname, 'compose-preload.js'), sandbox: true, contextIsolation: true },
     });
     const { id } = win.webContents;

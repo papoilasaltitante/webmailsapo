@@ -34,7 +34,7 @@ const shots = process.argv[2];
   const launch = () => _electron.launch({
     executablePath: require('electron'),
     args: [process.env.CORREIO_APP || path.join(__dirname, '..'), ...(process.platform === 'linux' ? ['--no-sandbox', '--password-store=basic'] : [])],
-    env: { ...process.env, CORREIO_BASE: base, CORREIO_LOGIN_ORIGIN: mock.sso, CORREIO_DATA: data, CORREIO_PREFETCH_MS: '20', HTTPS_PROXY: '', HTTP_PROXY: '', https_proxy: '', http_proxy: '' },
+    env: { ...process.env, CORREIO_BASE: base, CORREIO_LOGIN_ORIGIN: mock.sso, CORREIO_DATA: data, XDG_CONFIG_HOME: path.join(data, 'config'), CORREIO_PREFETCH_MS: '20', HTTPS_PROXY: '', HTTP_PROXY: '', https_proxy: '', http_proxy: '' },
   });
   const step = (name) => console.log(`✓ ${name}`);
   const pageAt = async (app, part) => {
@@ -261,7 +261,7 @@ const shots = process.argv[2];
   // Sem ligação: diz o que falta, e o aviso sai assim que um pedido resulta.
   mock.state.down = true;
   await page.locator('#folders button', { hasText: 'Família' }).click();
-  await page.getByText('Esta pasta ainda não foi guardada neste Mac.').waitFor();
+  await page.getByText('Esta pasta ainda não foi guardada neste computador.').waitFor();
   assert.equal(await page.textContent('#banner-text'), 'Sem ligação ao SAPO Mail.');
   await shot(page, '6-sem-ligacao');
   mock.state.down = false;
@@ -288,6 +288,25 @@ const shots = process.argv[2];
   assert.ok(await page.isHidden('#settings'));
   assert.equal(await page.evaluate(() => window.correio.settings().then((s) => s.user)), 'utilizador@sapo.pt');
   step('fechar as Definições guarda os dados de acesso');
+
+  // Fechar a janela deixa a app a verificar o correio; abri-la de novo mostra a mesma janela.
+  const mainShown = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible());
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  assert.equal(await mainShown(), false);
+  inbox[114] = { ...inbox[112], subject: 'Com a janela fechada' };
+  await sync();
+  await app.evaluate(({ app: a }) => a.emit('second-instance'));
+  assert.equal(await mainShown(), true);
+  await row(114).waitFor();
+  if (process.platform === 'linux') {
+    assert.equal(await page.getAttribute('#btn-reply', 'title'), 'Responder (Ctrl+R)');
+    const autostart = path.join(data, 'config', 'autostart', 'correio.desktop');
+    await page.evaluate(() => window.correio.changeSettings({ openAtLogin: true }));
+    assert.ok(fs.existsSync(autostart));
+    await page.evaluate(() => window.correio.changeSettings({ openAtLogin: false }));
+    assert.ok(!fs.existsSync(autostart));
+  }
+  step('continua em segundo plano e abre ao iniciar a sessão');
 
   // Escrever: o erro leva ao campo certo; ⌘S guarda nos Rascunhos.
   await page.click('#btn-compose');

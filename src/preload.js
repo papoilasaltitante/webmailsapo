@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const call = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
 contextBridge.exposeInMainWorld('correio', {
+  platform: process.platform,
   state: call('state'),
   sync: call('sync'),
   openFolder: call('folder:open'),

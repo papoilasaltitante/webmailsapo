@@ -74,8 +74,8 @@ function explain(err) {
   return {
     ENOSPC: 'Não há espaço livre no disco.',
     EDQUOT: 'Não há espaço livre no disco.',
-    EACCES: 'O macOS não deixa a app escrever nessa pasta. Escolha outra.',
-    EPERM: 'O macOS não deixa a app escrever nessa pasta. Escolha outra.',
+    EACCES: 'A app não tem permissão para escrever nessa pasta. Escolha outra.',
+    EPERM: 'A app não tem permissão para escrever nessa pasta. Escolha outra.',
     EROFS: 'Esse disco só permite leitura. Escolha outra pasta.',
     ENOENT: 'A pasta ou o ficheiro já não existe.',
     ENAMETOOLONG: 'O nome do ficheiro é demasiado comprido.',

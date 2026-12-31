@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const call = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
 contextBridge.exposeInMainWorld('composer', {
+  platform: process.platform,
   info: call('compose:info'),
   source: call('compose:source'),
   attach: call('compose:attach'),

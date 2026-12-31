@@ -1,6 +1,6 @@
 'use strict';
 const {
-  app, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, powerMonitor, safeStorage, session, shell,
+  app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, powerMonitor, session, shell,
 } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,6 +9,9 @@ const { Mailbox } = require('./mailbox');
 const { Search } = require('./search');
 const { createComposer } = require('./compose-window');
 const { Credentials, AutoLogin } = require('./auto-login');
+const autostart = require('./autostart');
+const cipher = require('./cipher');
+const { frame, icon } = require('./frame');
 const { Unsent } = require('./unsent');
 const {
   readJson, writeJson, writeFile, BodyStore, safeName, freeName, saveResponse, explain,
@@ -35,6 +38,7 @@ let bodies = null;
 let openFolder = FOLDER.inbox;
 let composer = null;
 let credentials = null;
+let tray = null;        // só em Linux
 let quitting = false;
 let askingToQuit = false;
 let settings = {};
@@ -60,19 +64,18 @@ function log(line) {
 // ---------- Sessão do SAPO ----------
 // A palavra-passe é escrita na página do SAPO e só fica guardada se o utilizador o pedir nas
 // Definições (ver auto-login.js). Os cookies de sessão não sobrevivem ao fecho da app, por isso
-// guardam-se cifrados com o Porta-chaves do macOS.
+// guardam-se cifrados com o porta-chaves do sistema.
 
 async function saveSessionCookies() {
-  if (!await safeStorage.isAsyncEncryptionAvailable()) return;
+  if (!await cipher.available()) return;
   const cookies = (await sapo.cookies.get({})).filter((c) => c.session);
-  writeFile(file('sessao.bin'), await safeStorage.encryptStringAsync(JSON.stringify(cookies)));
+  writeFile(file('sessao.bin'), await cipher.encrypt(JSON.stringify(cookies)));
 }
 
 async function restoreSessionCookies() {
   if (!fs.existsSync(file('sessao.bin'))) return;
   try {
-    const { result } = await safeStorage.decryptStringAsync(fs.readFileSync(file('sessao.bin')));
-    const cookies = JSON.parse(result);
+    const cookies = JSON.parse(await cipher.decrypt(fs.readFileSync(file('sessao.bin'))));
     for (const c of cookies) {
       const host = c.domain.replace(/^\./, '');
       await sapo.cookies.set({
@@ -199,16 +202,23 @@ async function renewSession() {
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1180, height: 760, minWidth: 820, minHeight: 480,
-    title: 'Correio', titleBarStyle: 'hiddenInset', backgroundColor: '#ffffff',
+    title: 'Correio', ...frame, backgroundColor: '#ffffff',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true },
     ...(settings.bounds || {}),
   });
   mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
   watchWindow(mainWindow);
-  // No Mac, fechar a janela não termina a app: continua a verificar o correio.
+  // Fechar a janela não termina a app: continua a verificar o correio.
   mainWindow.on('close', (e) => {
     saveSettings({ bounds: mainWindow.getNormalBounds() });
-    if (isMac && !quitting) { e.preventDefault(); mainWindow.hide(); }
+    if (quitting) return;
+    e.preventDefault();
+    mainWindow.hide();
+    // No Mac é o habitual. Em Linux explica-se da primeira vez, e onde a voltar a encontrar.
+    if (!isMac && !settings.toldBackground) {
+      saveSettings({ toldBackground: true });
+      notify('O Correio continua a verificar o correio', 'Para o voltar a ver, abra-o de novo no menu das aplicações. Para terminar, use Ctrl+Q na janela.');
+    }
   });
   mainWindow.on('closed', () => { mainWindow = null; });
 }
@@ -223,7 +233,7 @@ function openReader(folderId, id) {
   const offset = 60 + 24 * (readers.size % 8);
   const win = new BrowserWindow({
     x: x + offset, y: y + offset, width: 780, height: 680, minWidth: 420, minHeight: 320,
-    title: m.subject || '(sem assunto)', titleBarStyle: 'hiddenInset', backgroundColor: '#ffffff',
+    title: m.subject || '(sem assunto)', ...frame, backgroundColor: '#ffffff',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true },
   });
   const page = win.webContents.id;
@@ -400,7 +410,7 @@ function readSettings() {
   return {
     syncMinutes: settings.syncMinutes || SYNC_MINUTES.default, minMinutes: SYNC_MINUTES.min, maxMinutes: SYNC_MINUTES.max,
     notifications: settings.notifications !== false,
-    openAtLogin: isMac && app.getLoginItemSettings().openAtLogin, canOpenAtLogin: isMac,
+    openAtLogin: isMac ? app.getLoginItemSettings().openAtLogin : autostart.enabled(), canOpenAtLogin: true,
     user: credentials.user, loginBlock: credentials.user ? settings.loginBlock || null : null,
   };
 }
@@ -411,7 +421,9 @@ function changeSettings({ syncMinutes, notifications, openAtLogin }) {
     scheduleSync();
   }
   if (typeof notifications === 'boolean') saveSettings({ notifications });
-  if (typeof openAtLogin === 'boolean' && isMac) app.setLoginItemSettings({ openAtLogin });
+  if (typeof openAtLogin === 'boolean') {
+    if (isMac) app.setLoginItemSettings({ openAtLogin }); else autostart.set(openAtLogin, process.execPath);
+  }
   return readSettings();
 }
 
@@ -511,7 +523,7 @@ async function logout() {
   const { response } = await dialog.showMessageBox(mainWindow, {
     type: 'question', buttons: ['Terminar sessão', 'Cancelar'], defaultId: 1, cancelId: 1,
     message: 'Terminar a sessão do SAPO nesta app?',
-    detail: 'As mensagens e os dados de acesso guardados neste Mac são removidos. No webmail nada é apagado.',
+    detail: 'As mensagens e os dados de acesso guardados neste computador são removidos. No webmail nada é apagado.',
   });
   // Uma mensagem por enviar não pode ficar aberta e acabar por sair de outra conta.
   if (response !== 0 || !await composer.closeAll()) return;
@@ -532,6 +544,8 @@ async function logout() {
 let menuState = null;
 
 const NOTHING = { count: 0, kind: '', answer: false, unread: false, attachments: 0 };
+// Em Linux, Ctrl+⌫ apaga uma palavra nos campos de texto: o menu só lembra a tecla, que a janela trata.
+const removeKey = isMac ? { accelerator: 'Cmd+Backspace' } : { accelerator: 'Delete', registerAccelerator: false };
 const isMail = (win) => Boolean(win) && mailWindows().includes(win);
 
 /** O menu depende da janela à frente e do que lá está selecionado; só se refaz quando isso muda. */
@@ -552,11 +566,11 @@ function messageCommands(s, send) {
     reply: { label: 'Responder', accelerator: 'CmdOrCtrl+R', enabled: s.answer, click: send('reply') },
     replyAll: { label: 'Responder a todos', accelerator: 'Shift+CmdOrCtrl+R', enabled: s.answer, click: send('reply_all') },
     forward: { label: 'Reencaminhar', accelerator: 'Shift+CmdOrCtrl+F', enabled: s.answer, click: send('forward') },
-    remove: { label: 'Apagar', accelerator: 'CmdOrCtrl+Backspace', enabled: some, click: send('remove') },
+    remove: { label: 'Apagar', ...removeKey, enabled: some, click: send('remove') },
     spam: s.kind === 'trash'
       ? { label: 'Repor na Caixa de Entrada', enabled: some, click: send('restore') }
       : { label: s.kind === 'spam' ? 'Não é spam' : 'Marcar como spam', accelerator: 'Shift+CmdOrCtrl+J', enabled: some, click: send('spam') },
-    read: { label: `Marcar como ${s.unread ? 'lida' : 'não lida'}`, accelerator: 'Shift+CmdOrCtrl+U', enabled: some, click: send('toggle-read') },
+    read: { label: `Marcar como ${s.unread ? 'lida' : 'não lida'}`, accelerator: isMac ? 'Shift+Cmd+U' : 'Ctrl+U', enabled: some, click: send('toggle-read') },
     save: { label: s.attachments === 1 ? 'Guardar anexo…' : 'Guardar anexos…', accelerator: 'CmdOrCtrl+S', enabled: s.attachments > 0, click: send('save-attachments') },
     webmail: { label: s.kind === 'drafts' && s.count === 1 ? 'Continuar no webmail' : 'Abrir no webmail', accelerator: 'CmdOrCtrl+O', click: send('webmail') },
   };
@@ -619,8 +633,8 @@ function buildMenu(where, selection) {
         { type: 'separator' },
         { label: 'Terminar sessão do SAPO…', click: logout },
         { type: 'separator' },
-        { role: 'hide', label: 'Ocultar Correio' },
-        { role: 'quit', label: 'Sair do Correio' },
+        ...(isMac ? [{ role: 'hide', label: 'Ocultar Correio' }] : []),
+        { role: 'quit', label: 'Sair do Correio', accelerator: 'CmdOrCtrl+Q' },
       ],
     },
     {
@@ -676,6 +690,21 @@ function buildMenu(where, selection) {
   ]);
 }
 
+/** Ícone na barra do sistema, em Linux. Nem todos os ambientes o mostram: abrir a app de novo faz o mesmo. */
+function createTray() {
+  try {
+    tray = new Tray(nativeImage.createFromPath(icon).resize({ width: 22, height: 22 }));
+    tray.setToolTip('Correio');
+    tray.on('click', showMain);
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Abrir o Correio', click: showMain },
+      { label: 'Nova mensagem', click: () => composer.open() },
+      { type: 'separator' },
+      { label: 'Sair do Correio', click: () => app.quit() },
+    ]));
+  } catch (err) { log(`ícone na barra: ${err.message}`); }
+}
+
 // ---------- Arranque ----------
 
 function createMailbox(cache) {
@@ -700,7 +729,7 @@ function createMailbox(cache) {
 
 async function start() {
   settings = readJson(file('definicoes.json'), {});
-  if (dev && process.env.CORREIO_BASE) safeStorage.setUsePlainTextEncryption(true); // testes sem porta-chaves
+  if (dev && process.env.CORREIO_BASE) cipher.allowPlainText(); // testes sem porta-chaves
   sapo = session.fromPartition('persist:sapo');
   // O webmail só aceita os seus próprios pedidos; estes cabeçalhos são os que ele envia.
   sapo.webRequest.onBeforeSendHeaders({ urls: [`${BASE}/v7/services.php/*`, `${BASE}/v7/webmail.php*`] }, (d, cb) => {
@@ -712,13 +741,7 @@ async function start() {
   await restoreSessionCookies();
   credentials = new Credentials(file('acesso.bin'));
   await credentials.load();
-  unsent = new Unsent(file('por-enviar'), {
-    encrypt: async (text) => {
-      if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('sem cifra');
-      return safeStorage.encryptStringAsync(text);
-    },
-    decrypt: async (data) => (await safeStorage.decryptStringAsync(data)).result,
-  });
+  unsent = new Unsent(file('por-enviar'), cipher);
   createMailbox(readJson(file('cache.json'), {}));
   composer = createComposer({
     mailbox: () => mailbox, renewSession, restrictNavigation, log, unsent,
@@ -726,9 +749,11 @@ async function start() {
   });
   registerIpc();
   app.on('browser-window-focus', refreshMenu);
-  app.on('browser-window-blur', refreshMenu);
+  // Em Linux, abrir um menu pode tirar o foco à janela, e refazê-lo nessa altura fechava-o.
+  if (isMac) app.on('browser-window-blur', refreshMenu);
   refreshMenu();
   createMainWindow();
+  if (!isMac) createTray();
   log(`arranque ${app.getVersion()} ${process.platform}/${process.arch}`);
   mailbox.sync(openFolder);
   scheduleSync();
@@ -748,12 +773,18 @@ async function quit() {
   app.quit();
 }
 
+// Em ambientes que o Chromium não conhece (i3, Sway…), experimenta na mesma o porta-chaves habitual.
+if (process.platform === 'linux' && !app.commandLine.hasSwitch('password-store')
+  && !/gnome|unity|cinnamon|pantheon|xfce|deepin|ukui|kde/i.test(process.env.XDG_CURRENT_DESKTOP || '')) {
+  app.commandLine.appendSwitch('password-store', 'gnome-libsecret');
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', showMain);
   app.on('activate', showMain);
-  app.on('window-all-closed', () => { if (!isMac) app.quit(); });
+  app.on('window-all-closed', () => {}); // só se sai pelo menu
   app.on('before-quit', (e) => {
     if (quitting || !mailbox) return;
     e.preventDefault();
