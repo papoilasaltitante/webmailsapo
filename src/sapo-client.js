@@ -1,4 +1,5 @@
 'use strict';
+const { readable } = require('./subject');
 const { randomBytes } = require('node:crypto');
 // Cliente do SAPO Mail: faz os mesmos pedidos que o webmail (mail.sapo.pt/v7) faz.
 
@@ -278,7 +279,7 @@ class SapoClient {
       name: a.p || '', email: [a.e, a.b, /<([^<>]+)>\s*$/.exec(a.v || '')?.[1], a.v].find((v) => String(v || '').includes('@')) || '',
     })).filter((a) => a.email);
     return {
-      cacheid, hmac, subject: data.subject || '', body: data.body || '', identity: data.identity ?? null,
+      cacheid, hmac, subject: readable(data.subject), body: data.body || '', identity: data.identity ?? null,
       to: people(data.addr?.to), cc: people(data.addr?.cc), bcc: people(data.addr?.bcc),
       attachments: [].concat(tasks['imp:compose-atc'] || []).map((a) => ({
         num: a.num, name: stripTags(a.name) || 'anexo', bytes: Number(a.rawSize) || 0,
@@ -499,7 +500,7 @@ function toMessage(id, d) {
   const people = [].concat(d.from || []);
   return {
     id: String(id),
-    subject: d.subject || '',
+    subject: readable(d.subject),
     from: toAddress(people[0]),
     others: Math.max(0, people.length - 1),
     // O webmail só junta esta etiqueta ("Para:" ou "De:") quando a pessoa não é a que a pasta faz esperar.

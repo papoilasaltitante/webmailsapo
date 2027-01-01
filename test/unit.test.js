@@ -881,3 +881,15 @@ test('arranque automático em Linux: ficheiro .desktop com o caminho escapado', 
   assert.equal(autostart.enabled(), false);
   assert.equal(autostart.quote('/a$b%c'), '"/a\\\\$b%%c"');
 });
+
+test('assuntos com códigos de HTML leem-se com acentos, na lista e ao responder', async (t) => {
+  const { readable } = require('../src/subject');
+  assert.equal(readable('C&amp;eacute;sar enviou-lhe informa&ccedil;&otilde;es &#8220;j&#225;&#8221;'), 'César enviou-lhe informações “já”');
+  assert.equal(readable('Pão & vinho, R&D, a&copy=1, &naoexiste;'), 'Pão & vinho, R&D, a&copy=1, &naoexiste;');
+  assert.equal(readable(undefined), '');
+  const { mock, client, box } = await setup(t);
+  mock.state.folders[FOLDER.inbox][101].subject = 'C&amp;eacute;sar';
+  await box.sync();
+  assert.equal(box.lists[FOLDER.inbox].messages.find((m) => m.id === '101').subject, 'César');
+  assert.match((await client.composeFrom(FOLDER.inbox, '101', 'reply')).subject, /César$/);
+});

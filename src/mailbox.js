@@ -1,4 +1,5 @@
 'use strict';
+const { readable } = require('./subject');
 // Estado da app: pastas, listas e mensagens, sincronizados com o webmail.
 const { EventEmitter } = require('node:events');
 const { SapoError, FOLDER } = require('./sapo-client');
@@ -800,7 +801,7 @@ function assertSame(now, before) {
 
 /** Há nesta lista dos Enviados uma mensagem posterior com o mesmo assunto? */
 const isIn = (messages, { after, subject }) => messages.some((m) => Number(m.id) > after
-  && (!subject || m.subject.replace(/\s+/g, ' ').trim() === subject));
+  && (!subject || m.subject.replace(/\s+/g, ' ').trim() === readable(subject).replace(/\s+/g, ' ').trim()));
 
 function accountEmail(account) {
   const direct = [account.name, account.email, account.mail].find((v) => typeof v === 'string' && v.includes('@'));
