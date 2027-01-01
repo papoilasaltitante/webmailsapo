@@ -358,6 +358,17 @@ function notify(title, body, onClick) {
   n.on('click', () => { showMain(); onClick?.(); });
   n.on('failed', (_e, error) => log(`aviso não mostrado: ${error}`));
   n.show();
+  if (isMac) return;
+  // A dock do Ubuntu soma os avisos pendentes ao número de mensagens não lidas, e o total ficava errado.
+  notices.add(n);
+  setTimeout(() => dismiss(n), NOTICE_MS);
+}
+
+const NOTICE_MS = 10_000;
+const notices = new Set(); // avisos ainda na área de notificações, em Linux
+
+function dismiss(n) {
+  if (notices.delete(n)) n.close();
 }
 
 function onNewMail(messages) {
@@ -749,6 +760,7 @@ async function start() {
   });
   registerIpc();
   app.on('browser-window-focus', refreshMenu);
+  app.on('browser-window-focus', () => notices.forEach(dismiss));
   // Em Linux, abrir um menu pode tirar o foco à janela, e refazê-lo nessa altura fechava-o.
   if (isMac) app.on('browser-window-blur', refreshMenu);
   refreshMenu();
